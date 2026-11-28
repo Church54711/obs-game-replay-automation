@@ -130,7 +130,11 @@ function controls.update_status_controls(props)
 	if pause then obs.obs_property_set_visible(pause, not controls.paused) end
 	if resume then obs.obs_property_set_visible(resume, controls.paused or has_ignores) end
 	local never = obs.obs_properties_get(props, "never_capture")
-	if never then obs.obs_property_set_description(never, controls.never_capture_label()) end
+	if never then
+		obs.obs_property_set_description(never, controls.never_capture_label())
+		-- Remember what the button says; a click acts only on that app.
+		controls.never_capture_shown = controls.never_capture_key()
+	end
 end
 
 -- Editor rules are stored as one line per match in ui_game_overrides:
@@ -249,7 +253,16 @@ function controls.use_current()
 	local info = active_game_pid and controls.active_info or controls.last_detected
 	if not info then controls.notice = "Focus a game first, then return to Scripts"; return true end
 	local rule = find_game_override(info) or {}
-	local title = rule.title or ((info.exe == "javaw.exe" or info.exe == "java.exe") and info.title or "")
+	local title = rule.title
+	if title == nil then
+		title = ""
+		if info.exe == "javaw.exe" or info.exe == "java.exe" then
+			-- Suggest the title rules are matched against, up to the first
+			-- character a rule cannot store.
+			local identity = process_identities[build_process_identity_key(info)]
+			title = trim((((identity and identity.title) or info.title or ""):match("^[^|=;\r\n]*")))
+		end
+	end
 	obs.obs_data_set_string(controls.settings, "editor_exe", info.exe)
 	obs.obs_data_set_string(controls.settings, "editor_title", title)
 	-- Leave the folder blank unless a rule sets one, so Apply does not pin the
@@ -284,7 +297,15 @@ function controls.apply_editor(remove)
 		replay_seconds = seconds, fullscreen_only = obs.obs_data_get_bool(settings, "editor_fullscreen"),
 		enabled = obs.obs_data_get_bool(settings, "editor_enabled")}}}) then return true end
 	controls.select_saved_rule(settings, remove and "" or key)
-	controls.notice = remove and "Editor rule removed; advanced rules apply again" or ("Saved settings for " .. key)
+	local note = ""
+	if not remove and title == "" and obs.obs_data_get_bool(settings, "editor_enabled") then
+		local off = {}
+		for _, rule in ipairs(controls.overrides) do
+			if rule.exe == exe and rule.title ~= "" and rule.enabled == false then off[#off + 1] = '"' .. rule.title .. '"' end
+		end
+		if #off > 0 then note = ". Its title rules " .. table.concat(off, ", ") .. " are still turned off" end
+	end
+	controls.notice = remove and "Editor rule removed; advanced rules apply again" or ("Saved settings for " .. key .. note)
 	return true
 end
 
@@ -295,8 +316,16 @@ function controls.never_capture_target()
 	if not info then return nil end
 	local exe = info.exe:lower()
 	local title = ""
-	if exe == "javaw.exe" or exe == "java.exe" then title = trim((trim(info.title):lower()):match("^[^|=;\r\n]*")) end
+	if exe == "javaw.exe" or exe == "java.exe" then
+		-- Rules are matched against the title first seen for the process.
+		local identity = process_identities[build_process_identity_key(info)]
+		title = trim(((identity and identity.title) or info.title or ""):lower())
+	end
 	return info, exe, title
+end
+function controls.never_capture_key()
+	local info, exe, title = controls.never_capture_target()
+	return info and controls.rule_key(exe, title) or false
 end
 function controls.never_capture_label()
 	local info, exe, title = controls.never_capture_target()
@@ -310,19 +339,29 @@ end
 function controls.never_capture()
 	if not controls.settings then return false end
 	local info, exe, title = controls.never_capture_target()
-	if not info then controls.notice = "No game detected yet"; return true end
-	if exe:find("[|=;\r\n]") or ((exe == "javaw.exe" or exe == "java.exe") and title == "") then
-		controls.notice = "Cannot save a rule for this window; add its executable under Ignored apps instead"; return true
+	local key = info and controls.rule_key(exe, title) or false
+	-- The detected app may have changed since the panel was drawn. Never act
+	-- on an app other than the one the button names; the refresh relabels it.
+	if controls.never_capture_shown ~= nil and controls.never_capture_shown ~= key then
+		controls.notice = info and ("The detected app is now " .. exe .. ". Check the button, then click it again.")
+			or "No app is detected now"
+		return true
 	end
-	local key = controls.rule_key(exe, title)
+	if not info then controls.notice = "No game detected yet"; return true end
+	if exe:find("[|=;\r\n]") or title:find("[|=;\r\n]") or ((exe == "javaw.exe" or exe == "java.exe") and title == "") then
+		controls.notice = "This window's name or title contains | = or ;, which a rule cannot store. Use Ignore current game for this session instead."
+		return true
+	end
 	local existing = controls.find_editor_rule(key) or {}
 	local changes = {{exe = exe, title = title, rule = {folder = existing.folder, replay_seconds = existing.replay_seconds,
 		fullscreen_only = existing.fullscreen_only, enabled = false}}}
+	local turned_off = {}
 	if title == "" then
 		for _, rule in ipairs(controls.overrides) do
 			if rule.exe == exe and rule.title ~= "" and rule.enabled ~= false then
 				changes[#changes + 1] = {exe = exe, title = rule.title, rule = {folder = rule.folder,
 					replay_seconds = rule.replay_seconds, fullscreen_only = rule.fullscreen_only, enabled = false}}
+				turned_off[#turned_off + 1] = '"' .. rule.title .. '"'
 			end
 		end
 	end
@@ -336,10 +375,10 @@ function controls.never_capture()
 	if active_game_pid and controls.active_info == info then deactivate_active_game() end
 	if controls.last_detected == info then controls.last_detected = nil end
 	controls.message = "Excluded: " .. exe
-	local others = #changes - 1
 	controls.notice = "Never capturing " .. (title ~= "" and (exe .. ' windows titled "' .. title .. '"') or exe)
-		.. (others > 0 and (" (also turned off " .. others .. " title-specific rule" .. (others == 1 and "" or "s") .. ")") or "")
 		.. ". To undo, select it under Per-game settings, tick Allow this game, and click Apply."
+		.. (#turned_off > 0 and (" This also turned off its title rules " .. table.concat(turned_off, ", ")
+			.. "; re-allow each one the same way to restore it.") or "")
 	return true
 end
 

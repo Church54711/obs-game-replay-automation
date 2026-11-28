@@ -27,7 +27,8 @@ OBS scene collection, so there is nothing to browse for. Open OBS, go to
 at the top. Each remaining step has its own button.
 
 Setup can only do this when OBS has been opened at least once, because the
-scene collection does not exist before then. It only inserts the script entry
+scene collection does not exist before then. It uses the collection OBS will
+open next, matched by name as OBS does. It only inserts the script entry
 and leaves the rest of the file exactly as OBS wrote it, keeping a
 `.before-game-replay.bak` copy. It never adds a second copy if the collection
 already loads one, and it leaves collections alone when OBS keeps them in a
@@ -186,8 +187,10 @@ While setup is incomplete, the checklist also suggests assigning a save hotkey.
 - **Never capture** permanently excludes the app that triggered automation by
   mistake. The button names the app it will exclude. It saves per-game rules,
   so you can undo it in the per-game editor, and it also turns off that app's
-  title-specific rules. Java apps (`javaw.exe`) are excluded by window title
-  only, so other Java games keep working.
+  title-specific rules; re-allowing the app tells you which of those are still
+  off. Java apps (`javaw.exe`) are excluded by window title only, so other Java
+  games keep working. If a different app was detected after the panel was drawn,
+  the first click only updates the button so you can check it.
 
 Assign shortcuts under **Settings > Hotkeys**: Pause replay automation, Resume
 replay automation, Ignore current game for this session, Save replay with

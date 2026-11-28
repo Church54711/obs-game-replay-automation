@@ -564,26 +564,60 @@ function Get-ObsLocationOverride {
     return $null
 }
 
+function Get-SceneCollectionName([string]$Path) {
+    # OBS identifies a collection by its internal "name", or by its file name
+    # when that is empty. Unreadable files are never treated as a match.
+    try {
+        $text = [System.IO.File]::ReadAllText($Path)
+        $root = Skip-JsonWhitespace $text 0
+        if ($root -ge $text.Length -or $text[$root] -ne '{') { return $null }
+        $member = @((Get-JsonObjectMembers $text $root).Members | Where-Object { $_.Key -ceq 'name' })
+        if ($member.Count -eq 1 -and $text[$member[0].Start] -eq '"') {
+            $value = [string]($text.Substring($member[0].Start, $member[0].End - $member[0].Start) | ConvertFrom-Json)
+            if ($value -ne '') { return $value }
+        }
+        return [System.IO.Path]::GetFileNameWithoutExtension($Path)
+    } catch { return $null }
+}
+
 function Get-CurrentSceneCollectionPath {
     param([Parameter(Mandatory = $true)][string]$ConfigRoot)
 
-    # OBS 31+ records the active collection in user.ini as "Name.json";
-    # older builds used global.ini and stored the name without an extension.
+    # OBS starts with the collection named by [Basic] SceneCollection (user.ini
+    # on OBS 31+, global.ini before). SceneCollectionFile is only a hint, so
+    # each candidate's internal name must match.
+    $sceneDirectory = Join-Path $ConfigRoot 'basic\scenes'
+    if (-not (Test-Path -LiteralPath $sceneDirectory -PathType Container)) { return $null }
     foreach ($iniName in @('user.ini', 'global.ini')) {
         $iniPath = Join-Path $ConfigRoot $iniName
         if (-not (Test-Path -LiteralPath $iniPath -PathType Leaf)) { continue }
         $section = ''
+        $name = $null
+        $fileName = $null
         foreach ($line in [System.IO.File]::ReadAllLines($iniPath)) {
             $trimmed = $line.Trim().TrimStart([char]0xFEFF)
             if ($trimmed -match '^\[(.+)\]$') { $section = $matches[1]; continue }
-            if ($section -ne 'Basic' -or $trimmed -notmatch '^SceneCollectionFile=(.+)$') { continue }
-            $fileName = $matches[1].Trim()
-            if ($fileName -notmatch '(?i)\.json$') { $fileName += '.json' }
-            if ($fileName.StartsWith('.') -or $fileName.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) { return $null }
-            $path = Join-Path (Join-Path $ConfigRoot 'basic\scenes') $fileName
-            if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
-            return $null
+            if ($section -ne 'Basic') { continue }
+            if ($trimmed -match '^SceneCollection=(.*)$') { $name = $matches[1].Trim() }
+            elseif ($trimmed -match '^SceneCollectionFile=(.*)$') { $fileName = $matches[1].Trim() }
         }
+        if ([string]::IsNullOrEmpty($name)) { continue }
+        $candidates = [System.Collections.Generic.List[string]]::new()
+        if (-not [string]::IsNullOrEmpty($fileName)) {
+            if ($fileName -notmatch '(?i)\.json$') { $fileName += '.json' }
+            if (-not $fileName.StartsWith('.') -and $fileName.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -lt 0) {
+                $candidates.Add((Join-Path $sceneDirectory $fileName))
+            }
+        }
+        foreach ($file in Get-ChildItem -LiteralPath $sceneDirectory -Filter '*.json' -File) {
+            if ($file.Extension -ieq '.json' -and -not $candidates.Contains($file.FullName)) { $candidates.Add($file.FullName) }
+        }
+        foreach ($candidate in $candidates) {
+            if ((Test-Path -LiteralPath $candidate -PathType Leaf) -and (Get-SceneCollectionName $candidate) -ceq $name) {
+                return $candidate
+            }
+        }
+        return $null
     }
     return $null
 }
@@ -639,6 +673,9 @@ function Get-JsonObjectMembers([string]$Text, [int]$Open) {
         if ($Text[$index] -ne '"') { throw 'Expected a JSON key.' }
         $keyEnd = Skip-JsonString $Text $index
         $key = $Text.Substring($index + 1, $keyEnd - $index - 2)
+        # OBS writes plain keys. An escaped key could decode to "modules" and
+        # be missed here, so treat it as an unexpected layout.
+        if ($key.Contains('\')) { throw 'Escaped JSON keys are not supported.' }
         $index = Skip-JsonWhitespace $Text $keyEnd
         if ($index -ge $Text.Length -or $Text[$index] -ne ':') { throw 'Expected a JSON colon.' }
         $valueStart = Skip-JsonWhitespace $Text ($index + 1)
@@ -732,15 +769,21 @@ function Register-ObsScript {
     $backupPath = "$scenePath.before-game-replay.bak"
     $suffix = 1
     while (Test-Path -LiteralPath $backupPath) { $backupPath = "$scenePath.before-game-replay.$suffix.bak"; $suffix++ }
-    [System.IO.File]::WriteAllBytes($backupPath, $bytes)
-    $result.BackupPath = $backupPath
+    $originalHash = (Get-FileHash -LiteralPath $scenePath -Algorithm SHA256).Hash
     $temporary = "$scenePath.game-replay-$([guid]::NewGuid().ToString('N')).tmp"
     try {
+        [System.IO.File]::WriteAllBytes($backupPath, $bytes)
+        $result.BackupPath = $backupPath
         [System.IO.File]::WriteAllText($temporary, $updated, [System.Text.UTF8Encoding]::new($hasBom))
         [System.IO.File]::Replace($temporary, $scenePath, [NullString]::Value)
     } catch {
         Write-Warning "Could not add the script to OBS scene collection '$scenePath'; it was not changed. Add the script in Tools > Scripts instead. $($_.Exception.Message)"
         $result.Status = 'failed'
+        # Nothing changed, so the backup is not needed.
+        if ($null -ne $result.BackupPath -and (Get-FileHash -LiteralPath $scenePath -Algorithm SHA256).Hash -eq $originalHash) {
+            Remove-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+            $result.BackupPath = $null
+        }
         return $result
     } finally {
         if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }

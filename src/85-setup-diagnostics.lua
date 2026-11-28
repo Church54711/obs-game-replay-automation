@@ -2,22 +2,27 @@
 -- No server, network listener, desktop capture, or retained property pointers.
 -- What the checklist checks. While the Scripts dialog is being edited, OBS
 -- calls modified callbacks immediately but script_update only after a delay,
--- so the checklist reads pending values from the dialog's settings.
+-- so the checklist reads pending values from the dialog's settings. Without
+-- a ready preferences store the legacy sidecar overrides those values, so the
+-- live settings are used instead.
 function controls.setup_targets(settings)
-    if not settings then return {root = output_root, capture = game_capture_source, audio = game_audio_source} end
+    if not settings or (not user_store.ready and not user_store.disabled) then
+        return {root = output_root, root_valid = true, capture = game_capture_source, audio = game_audio_source}
+    end
     local root = clean_root_path(obs.obs_data_get_string(settings, "output_root"))
-    if root == "" or not is_absolute_windows_path(root) then root = default_output_root end
-    return {root = root, capture = trim(obs.obs_data_get_string(settings, "game_capture_source")),
+    return {root = root, root_valid = root ~= "" and is_absolute_windows_path(root),
+        capture = trim(obs.obs_data_get_string(settings, "game_capture_source")),
         audio = trim(obs.obs_data_get_string(settings, "game_audio_source"))}
 end
 function controls.health(targets)
     targets = targets or controls.setup_targets()
     local result = {capture=false, audio=false, capture_exists=false, audio_exists=false,
-        capture_in_scene=false, audio_in_scene=false, destination=directory_exists(targets.root), save_hotkey=false}
+        capture_in_scene=false, audio_in_scene=false, save_hotkey=false,
+        destination=targets.root_valid ~= false and directory_exists(targets.root)}
     local scene_source = obs.obs_frontend_get_current_scene()
     local scene = scene_source and obs.obs_scene_from_source(scene_source) or nil
     for _, entry in ipairs({{"capture",targets.capture,"game_capture"}, {"audio",targets.audio,"wasapi_process_output_capture"}}) do
-        local source = obs.obs_get_source_by_name(entry[2])
+        local source = entry[2] ~= "" and obs.obs_get_source_by_name(entry[2]) or nil
         if source then
             result[entry[1] .. "_exists"] = not obs.obs_source_removed(source)
             result[entry[1]] = result[entry[1] .. "_exists"] and obs.obs_source_get_unversioned_id(source) == entry[3]
@@ -43,78 +48,93 @@ function controls.health(targets)
     return result
 end
 
--- Each required check names the action that fixes it, so the panel can show
--- only the buttons that are useful right now.
+-- Each required check has an id, a state, and the action that fixes it, so
+-- the panel can show only the buttons that are useful right now.
 function controls.setup_checks(health, targets)
     targets = targets or controls.setup_targets()
     health = health or controls.health(targets)
     local checks = {}
-    local function add(ok, text, action) checks[#checks + 1] = {ok = ok, text = text, action = action} end
+    local function add(id, state, text, action)
+        checks[#checks + 1] = {id = id, state = state, ok = state == "ok", text = text, action = action}
+    end
     for _, entry in ipairs({{"capture", targets.capture, "Game Capture"}, {"audio", targets.audio, "Application Audio Capture"}}) do
         local key, name, kind = entry[1], entry[2], entry[3]
-        if health[key] and health[key .. "_in_scene"] then
-            add(true, kind .. ' source "' .. name .. '" is in the current scene')
+        if name == "" then
+            add(key, "empty", "Enter the name of your " .. kind .. " source under Basics.")
+        elseif health[key] and health[key .. "_in_scene"] then
+            add(key, "ok", kind .. ' source "' .. name .. '" is in the current scene')
         elseif health[key .. "_exists"] and not health[key] then
-            add(false, '"' .. name .. '" is not a ' .. kind .. " source. Pick a different source under Basics.")
+            add(key, "type", '"' .. name .. '" is not a ' .. kind .. " source. Pick a different source under Basics.")
         elseif health[key] then
-            add(false, kind .. ' source "' .. name .. '" is not in the current scene. Click "Add missing capture sources".', "create_sources")
+            add(key, "scene", kind .. ' source "' .. name .. '" is not in the current scene. Click "Add missing capture sources".', "create_sources")
         else
-            add(false, "There is no " .. kind .. ' source named "' .. name .. '". Click "Add missing capture sources".', "create_sources")
+            add(key, "missing", "There is no " .. kind .. ' source named "' .. name .. '". Click "Add missing capture sources".', "create_sources")
         end
     end
-    if not health.destination then
-        add(false, 'The clip folder does not exist yet. Click "Create the clip folder".', "prepare_folder")
+    if targets.root_valid == false then
+        add("folder", "invalid", "Choose a full clip folder path, starting with a drive letter, under Basics.")
+    elseif not health.destination then
+        add("folder", "missing", 'The clip folder does not exist yet. Click "Create the clip folder".', "prepare_folder")
     elseif controls.write_probe == false and controls.write_probe_root == targets.root then
-        add(false, "Cannot write to the clip folder. Check its permissions or choose another folder under Basics.")
+        add("folder", "unwritable", "Cannot write to the clip folder. Check its permissions or choose another folder under Basics.")
     else
-        add(true, "Clip folder is ready")
+        add("folder", "ok", "Clip folder is ready")
     end
     if not health.buffer_enabled then
-        add(false, 'Replay buffer is off in this OBS profile. Click "Turn on the replay buffer".', "enable_buffer")
+        add("buffer", "off", 'Replay buffer is off in this OBS profile. Click "Turn on the replay buffer".', "enable_buffer")
     elseif not health.buffer_output then
-        add(false, "Replay buffer is turned on but OBS has not created it yet. Restart OBS. If it stays unavailable, "
+        add("buffer", "pending", "Replay buffer is turned on but OBS has not created it yet. Restart OBS. If it stays unavailable, "
             .. "your recording format (Lossless or Custom Output (FFmpeg)) does not support a replay buffer.")
     else
-        add(true, "Replay buffer is enabled")
+        add("buffer", "ok", "Replay buffer is enabled")
     end
     local complete = true
     for _, check in ipairs(checks) do complete = complete and check.ok end
     return checks, complete, health
 end
-function controls.setup_text(settings)
+-- The checklist text, a summary of every check's state (which also decides
+-- the visible buttons), and the set of fix buttons to show.
+function controls.setup_view(settings)
     local checks, complete, health = controls.setup_checks(nil, controls.setup_targets(settings))
-    if complete then return "✓ Setup complete. Automation is ready for your next game." end
-    local lines = {"Finish these steps before automation can save clips:"}
-    for _, check in ipairs(checks) do lines[#lines + 1] = (check.ok and "✓ " or "✗ ") .. check.text end
-    if not health.save_hotkey then
-        lines[#lines + 1] = 'Tip: assign a key to "Save replay with confirmation" in OBS Settings > Hotkeys.'
+    local states, needed = {}, {}
+    for _, check in ipairs(checks) do
+        states[#states + 1] = check.id .. "=" .. check.state
+        if not check.ok and check.action then needed[check.action] = true end
     end
-    return table.concat(lines, "\n")
+    local text = "✓ Setup complete. Automation is ready for your next game."
+    if not complete then
+        local lines = {"Finish these steps before automation can save clips:"}
+        for _, check in ipairs(checks) do lines[#lines + 1] = (check.ok and "✓ " or "✗ ") .. check.text end
+        if not health.save_hotkey then
+            lines[#lines + 1] = 'Tip: assign a key to "Save replay with confirmation" in OBS Settings > Hotkeys.'
+        end
+        text = table.concat(lines, "\n")
+    end
+    return text, table.concat(states, ";"), needed
+end
+function controls.setup_text(settings)
+    return (controls.setup_view(settings))
 end
 controls.setup_actions = {"prepare_folder", "create_sources", "enable_buffer"}
-function controls.update_setup_visibility(props, settings)
-    local checks = controls.setup_checks(nil, controls.setup_targets(settings))
-    local needed = {}
-    for _, check in ipairs(checks) do if not check.ok and check.action then needed[check.action] = true end end
+function controls.update_setup_visibility(props, needed)
     for _, name in ipairs(controls.setup_actions) do
         local property = obs.obs_properties_get(props, name)
         if property then obs.obs_property_set_visible(property, needed[name] == true) end
     end
 end
--- Returns true when the checklist changed. Its text names every failing item,
--- so an unchanged text also means the visible fix buttons are unchanged.
+-- Updates the checklist and returns true only when a check's state changed.
+-- Rebuilding the dialog moves the text cursor, so typing a source name does
+-- not redraw on every keystroke; the new text shows on the next refresh.
 function controls.render_setup(props, settings)
     local setup = obs.obs_properties_get(props, "setup_status")
     if not setup then return false end
-    local text = controls.setup_text(settings)
-    if text == controls.rendered_setup_text then return false end
-    controls.rendered_setup_text = text
+    local text, states, needed = controls.setup_view(settings)
     obs.obs_property_set_description(setup, text)
-    controls.update_setup_visibility(props, settings)
+    if states == controls.rendered_setup_states then return false end
+    controls.rendered_setup_states = states
+    controls.update_setup_visibility(props, needed)
     return true
 end
--- Refreshing rebuilds the dialog, so only refresh when the checklist changed;
--- typing a folder path does not redraw on every keystroke.
 function controls.on_basics_changed(props, property, settings)
     return controls.render_setup(props, settings)
 end
@@ -269,7 +289,7 @@ function controls.add_setup_properties(props)
         local fn = action[3]
         obs.obs_properties_add_button(props, action[1], action[2], function(p) fn(); return controls.refresh(p) end)
     end
-    controls.rendered_setup_text = nil
+    controls.rendered_setup_states = nil
     controls.render_setup(props)
 end
 function controls.add_maintenance_properties(props)

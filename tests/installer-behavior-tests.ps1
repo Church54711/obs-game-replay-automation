@@ -180,12 +180,12 @@ try {
 
     # Fresh installs add the script to the current scene collection only, keep
     # other scripts, never duplicate the automation, and honor the opt-out.
-    function New-FreshFixture([string]$Name, [string]$IniName, [string]$IniValue, [string]$SceneJson) {
+    function New-FreshFixture([string]$Name, [string]$IniName, [string]$IniValue, [string]$SceneJson, [string]$CollectionName = 'Fresh') {
         $root = Join-Path $tempRoot $Name
         $paths = [pscustomobject]@{ Scripts = (Join-Path $root 'scripts'); Config = (Join-Path $root 'obs-config'); Replays = (Join-Path $root 'replays') }
         $scenes = Join-Path $paths.Config 'basic\scenes'
         New-Item -ItemType Directory -Path $paths.Scripts, $paths.Replays, $scenes -Force | Out-Null
-        [IO.File]::WriteAllText((Join-Path $paths.Config $IniName), "[General]`r`nName=x`r`n[Basic]`r`nProfile=Main`r`nSceneCollection=Fresh`r`nSceneCollectionFile=$IniValue`r`n", [Text.UTF8Encoding]::new($true))
+        [IO.File]::WriteAllText((Join-Path $paths.Config $IniName), "[General]`r`nName=x`r`n[Basic]`r`nProfile=Main`r`nSceneCollection=$CollectionName`r`nSceneCollectionFile=$IniValue`r`n", [Text.UTF8Encoding]::new($true))
         [IO.File]::WriteAllText((Join-Path $scenes 'Fresh.json'), $SceneJson)
         [IO.File]::WriteAllText((Join-Path $scenes 'Other.json'), '{"sources":[]}')
         return $paths
@@ -229,7 +229,7 @@ try {
     if ($script:lastRegistrationOther -ne 'D:/Old OBS/game-replay-auto.lua') { throw 'The other copy was not reported to Setup.' }
     $optOut = New-FreshFixture 'fresh-opt-out' 'user.ini' 'Fresh.json' '{"sources":[]}'
     if ((Invoke-FreshInstall $optOut -Skip) -ne 'skipped' -or (Get-FreshScripts $optOut).Count -ne 0) { throw 'SkipScriptRegistration was ignored.' }
-    $missing = New-FreshFixture 'fresh-missing' 'user.ini' 'Gone.json' '{"sources":[]}'
+    $missing = New-FreshFixture 'fresh-missing' 'user.ini' 'Gone.json' '{"sources":[]}' 'Gone'
     if ((Invoke-FreshInstall $missing) -ne 'no-collection') { throw 'A missing current collection was not reported.' }
     Write-Host 'PASS registration handles global.ini, existing copies, opt-out, and missing collections'
 
@@ -260,13 +260,28 @@ try {
     New-Item -ItemType Directory -Path $elsewhere -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $relocated.Config 'global.ini'), "[General]`r`nPre31Migrated=true`r`n[Locations]`r`nSceneCollections=$elsewhere`r`n")
     if ((Invoke-FreshInstall $relocated) -ne 'custom-location' -or (Get-FreshScripts $relocated).Count -ne 0) { throw 'A relocated scene collection folder was not left alone.' }
+    # An invalid file hint is ignored; the collection is still found by name.
     $strange = New-FreshFixture 'fresh-strange' 'user.ini' 'Bad|Name.json' '{"sources":[]}'
-    if ((Invoke-FreshInstall $strange) -ne 'no-collection') { throw 'An invalid collection file name was not rejected safely.' }
+    if ((Invoke-FreshInstall $strange) -ne 'registered') { throw 'An invalid collection file name hint was not ignored safely.' }
+    # OBS starts the collection named in SceneCollection; a stale file hint must not win.
+    $stale = New-FreshFixture 'fresh-stale-hint' 'user.ini' 'Fresh.json' '{"name":"Old","sources":[]}' 'My Scenes'
+    $mainScene = Join-Path $stale.Config 'basic\scenes\Main.json'
+    [IO.File]::WriteAllText($mainScene, '{"name":"My Scenes","sources":[]}')
+    if ((Invoke-FreshInstall $stale) -ne 'registered' -or (Get-FreshScripts $stale).Count -ne 0 -or
+        @(([IO.File]::ReadAllText($mainScene) | ConvertFrom-Json).modules.'scripts-tool').Count -ne 1) {
+        throw 'Registration did not follow the collection OBS will actually load.'
+    }
+    # "modul" + backslash + "u0065s" decodes to "modules".
+    $escaped = New-FreshFixture 'fresh-escaped-key' 'user.ini' 'Fresh.json' ('{"modul' + [char]92 + 'u0065s":{"scripts-tool":[]},"sources":[]}')
+    $escapedBefore = (Get-FileHash -LiteralPath (Join-Path $escaped.Config 'basic\scenes\Fresh.json')).Hash
+    if ((Invoke-FreshInstall $escaped 3>$null) -notin @('unreadable', 'no-collection') -or (Get-FileHash -LiteralPath (Join-Path $escaped.Config 'basic\scenes\Fresh.json')).Hash -ne $escapedBefore) {
+        throw 'An escaped JSON key was not left alone.'
+    }
     $odd = New-FreshFixture 'fresh-odd-entry' 'user.ini' 'Fresh.json' '{"sources":[],"modules":{"scripts-tool":[{"path":"C:/bad|<name>.lua","settings":{}},{"settings":{}},"text"]}}'
     if ((Invoke-FreshInstall $odd) -ne 'registered' -or (Get-FreshScripts $odd).Count -ne 4) { throw 'Malformed unrelated script entries broke registration.' }
     $unreadable = New-FreshFixture 'fresh-unreadable' 'user.ini' 'Fresh.json' '{"sources":['
     $unreadableBefore = (Get-FileHash -LiteralPath (Join-Path $unreadable.Config 'basic\scenes\Fresh.json')).Hash
-    if ((Invoke-FreshInstall $unreadable 3>$null) -ne 'unreadable' -or (Get-FileHash -LiteralPath (Join-Path $unreadable.Config 'basic\scenes\Fresh.json')).Hash -ne $unreadableBefore) {
+    if ((Invoke-FreshInstall $unreadable 3>$null) -notin @('unreadable', 'no-collection') -or (Get-FileHash -LiteralPath (Join-Path $unreadable.Config 'basic\scenes\Fresh.json')).Hash -ne $unreadableBefore) {
         throw 'A malformed scene collection was changed or failed the installation.'
     }
     Write-Host 'PASS registration handles reinstall, relocated collections, invalid names, odd entries, and malformed scenes'

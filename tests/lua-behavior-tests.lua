@@ -22,7 +22,7 @@ function fixture.reset()
     controls.low_space_gib = 5; controls.sound = false; controls.last_storage_warning = nil
     controls.editor_loaded_key = nil; controls.write_probe = nil; controls.write_probe_root = nil
     controls.message = "Waiting for a game"; fixture.scene = nil
-    fixture.config_save_result = nil; controls.rendered_setup_text = nil
+    fixture.config_save_result = nil; controls.rendered_setup_states = nil; controls.never_capture_shown = nil
     controls.free_bytes = function() return 100 * 1073741824 end
     fixture.saves = 0; fixture.saved_path = ""
     if fixture.closed then prune_game_identities(true) end
@@ -436,7 +436,7 @@ fixture.test("never capture also turns off title rules and names its target", fu
     local props = script_properties()
     assert(obs.obs_properties_get(props, "never_capture").text == "Never capture game.exe")
     controls.never_capture()
-    assert(controls.notice:find("also turned off 1 title-specific rule", 1, true), controls.notice)
+    assert(controls.notice:find('turned off its title rules "game alpha"', 1, true), controls.notice)
     poll_foreground_game(); fixture.now = fixture.now + 3; poll_foreground_game()
     assert(not fixture.active, "A title-specific allow rule resumed capture")
     assert(find_game_override(fixture.info).enabled == false)
@@ -446,6 +446,9 @@ fixture.test("never capture scopes Java apps to the window title", function()
     controls.last_detected = java
     assert(controls.never_capture_label() == "Never capture javaw.exe (this window title)")
     controls.never_capture()
+    assert((controls.settings.ui_game_overrides or "") == "", "A title a rule cannot store was saved as a broader match")
+    assert(controls.notice:find("cannot store", 1, true), controls.notice)
+    java.title = "Some Tool"; controls.never_capture()
     assert(controls.settings.ui_game_overrides == "javaw.exe|some tool=enabled=false", controls.settings.ui_game_overrides)
     local other = { pid = 2, exe = "javaw.exe", title = "Minecraft 1.21", hwnd = 21 }
     assert(find_game_override(other) == nil, "Excluding one Java app excluded every Java game")
@@ -484,6 +487,68 @@ fixture.test("changing Basics refreshes the checklist from pending dialog values
     assert(obs.obs_properties_get(props, "setup_status").text:find('no Game Capture source named "Other Capture"', 1, true))
     assert(obs.obs_properties_get(props, "create_sources").visible)
     assert(not capture.modified(props, capture, s), "An unchanged checklist still forced a dialog refresh")
+end)
+
+fixture.test("never capture acts only on the app its button names", function()
+    local first = { pid = 1, exe = "first.exe", title = "First", hwnd = 30, is_fullscreen = true, is_excluded = false }
+    local second = { pid = 2, exe = "second.exe", title = "Second", hwnd = 31, is_fullscreen = true, is_excluded = false }
+    controls.last_detected = first
+    local props = script_properties()
+    local button = obs.obs_properties_get(props, "never_capture")
+    assert(button.text == "Never capture first.exe")
+    controls.last_detected = second -- the user played something else meanwhile
+    button.callback(props)
+    assert((controls.settings.ui_game_overrides or "") == "", "Excluded an app the button did not name")
+    assert(controls.notice:find("now second.exe", 1, true) and button.text == "Never capture second.exe", controls.notice)
+    button.callback(props)
+    assert(controls.settings.ui_game_overrides == "second.exe=enabled=false", controls.settings.ui_game_overrides)
+end)
+fixture.test("never capture uses the title rules match for a running Java app", function()
+    local java = { pid = 2, exe = "javaw.exe", title = "My Java App - Project 2", hwnd = 40, is_fullscreen = true, is_excluded = false }
+    process_identities[build_process_identity_key(java)] = { title = "My Java App", exe = "javaw.exe" }
+    controls.last_detected = java
+    controls.never_capture()
+    assert(controls.settings.ui_game_overrides == "javaw.exe|my java app=enabled=false", controls.settings.ui_game_overrides)
+    process_identities = {}
+end)
+fixture.test("re-allowing an app reminds the user of title rules still turned off", function()
+    fixture.select()
+    local s = controls.settings
+    s.editor_exe = "game.exe"; s.editor_title = "game alpha"; s.editor_folder = ""; s.editor_seconds = 0
+    s.editor_fullscreen = true; s.editor_enabled = true
+    controls.apply_editor(false)
+    controls.never_capture()
+    s.editor_exe = "game.exe"; s.editor_title = ""; s.editor_enabled = true
+    controls.apply_editor(false)
+    assert(controls.notice:find('title rules "game alpha" are still turned off', 1, true), controls.notice)
+end)
+fixture.test("checklist handles partial, empty, and relative Basics values", function()
+    local s = controls.settings
+    s.output_root = [[C:\Replays]]; s.game_capture_source = "Other Capture"; s.game_audio_source = "Game Audio"
+    fixture.scene = { items = { ["Game Capture"] = true, ["Game Audio"] = true } }
+    local props = script_properties()
+    local capture = obs.obs_properties_get(props, "game_capture_source")
+    capture.modified(props, capture, s)
+    s.game_capture_source = "Other Captur"
+    assert(not capture.modified(props, capture, s), "Typing in the same failing state rebuilt the dialog")
+    assert(obs.obs_properties_get(props, "setup_status").text:find('"Other Captur"', 1, true), "Checklist text was not kept current")
+    s.game_capture_source = ""
+    assert(capture.modified(props, capture, s))
+    local text = obs.obs_properties_get(props, "setup_status").text
+    assert(text:find("Enter the name of your Game Capture source", 1, true), text)
+    assert(not obs.obs_properties_get(props, "create_sources").visible, "Offered to create a source with an empty name")
+    s.game_capture_source = "Game Capture"; s.output_root = "Replays"
+    local folder = obs.obs_properties_get(props, "output_root")
+    assert(folder.modified(props, folder, s))
+    text = obs.obs_properties_get(props, "setup_status").text
+    assert(text:find("Choose a full clip folder path", 1, true) and not text:find("Setup complete", 1, true), text)
+    assert(not obs.obs_properties_get(props, "prepare_folder").visible)
+end)
+fixture.test("checklist uses live settings while the legacy sidecar is in charge", function()
+    user_store.disabled = false; user_store.ready = false
+    local targets = controls.setup_targets({ output_root = [[D:\Elsewhere]], game_capture_source = "Dialog Capture" })
+    user_store.disabled = true
+    assert(targets.root == output_root and targets.capture == game_capture_source, "Checklist ignored the sidecar's values")
 end)
 
 prune_game_identities(true)
