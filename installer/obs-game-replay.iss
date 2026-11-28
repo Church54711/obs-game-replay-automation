@@ -45,7 +45,7 @@ Source: "setup-bridge.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Tasks]
 Name: registerscript; Description: "Load the script in OBS for me (new installations, current scene collection)"
-Name: updatechecks; Description: "Enable daily update notifications"; Flags: unchecked
+Name: updatechecks; Description: "Also show a daily desktop notification for updates (OBS shows them in Tools > Scripts)"; Flags: unchecked
 
 [Icons]
 Name: "{group}\Check for Updates"; Filename: "{code:ScriptsFolder}\Update OBS Game Replay Automation.cmd"

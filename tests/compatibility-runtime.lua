@@ -207,11 +207,47 @@ local function fixture_preferences()
     controls.notice = ""
     obs.script_log(obs.LOG_INFO, "COMPATIBILITY: settings migration, scene reuse, export/import, corruption and write conflict checks passed")
 end
+-- Update notices with OBS's JSON reader, the real cache file, the real panel,
+-- and a real hidden process. Nothing is requested from GitHub: automatic
+-- checks are off for this disposable OBS and curl only prints its version.
+local function fixture_updates()
+    obs.obs_data_set_bool(controls.settings, "update_checks", false)
+    assert(not updates.enabled(), "Update checks could not be turned off")
+    local sample = '{"url":"https://api.github.com/x","author":{"login":"bot","id":1},"tag_name":"v99.0.0",'
+        .. '"draft":false,"prerelease":false,"assets":[{"name":"a.zip","size":1}],"body":"Notes"}'
+    updates.finish(sample, true)
+    assert(updates.latest == "99.0.0" and updates.available(), "Release JSON was not read")
+    assert(controls.notice:find("99.0.0 is available", 1, true), "Check result missing: " .. controls.notice)
+    assert(user_store.exists(updates.cache_path()), "Update cache was not written")
+    updates.latest = nil
+    updates.load_cache()
+    assert(updates.latest == "99.0.0" and updates.next_at > os.time() + 3600, "Update cache was not read back")
+    local props = script_properties()
+    assert(obs.obs_property_visible(obs.obs_properties_get(props, "group_update")), "Update group hidden")
+    assert(obs.obs_property_description(obs.obs_properties_get(props, "update_text")):find("99.0.0", 1, true), "Update text missing")
+    updates.finish("not json", true)
+    assert(updates.failed and updates.latest == "99.0.0", "Unreadable answer replaced the known release")
+    local places = updates.locations()
+    assert(places and places.system ~= "" and places.temp ~= "", "Windows folders unavailable")
+    local handle = updates.spawn(places.system .. "\\curl.exe", "curl.exe -q --version", places.temp)
+    assert(handle, "Hidden curl.exe did not start")
+    assert(kernel32.WaitForSingleObject(handle, 10000) == 0, "Hidden curl.exe did not finish")
+    local code = ffi.new("DWORD[1]", 1)
+    assert(kernel32.GetExitCodeProcess(handle, code) ~= 0 and code[0] == 0, "Hidden curl.exe failed")
+    kernel32.CloseHandle(handle)
+    updates.latest, updates.failed = nil, false
+    kernel32.DeleteFileW(utf8_to_wide(updates.cache_path()))
+    controls.refresh(props)
+    assert(not obs.obs_property_visible(obs.obs_properties_get(props, "group_update")), "Update group stayed visible")
+    controls.notice = ""
+    obs.script_log(obs.LOG_INFO, "COMPATIBILITY: update notice reading, cache, panel group and hidden process checks passed")
+end
 local function fixture_setup()
     local scene_source = obs.obs_frontend_get_current_scene()
     if not scene_source then return end
     obs.timer_remove(fixture_setup)
     fixture_preferences()
+    fixture_updates()
     for _, pair in ipairs({{"SimpleOutput", "FilePath"}, {"AdvOut", "RecFilePath"},
         {"SimpleOutput", "RecRBTime"}, {"AdvOut", "RecRBTime"}}) do
         fixture_profile_before[#fixture_profile_before + 1] = {section=pair[1], key=pair[2],

@@ -107,3 +107,6 @@ local controls = { paused = false, ignored = {}, overrides = {}, hotkeys = {},
     message = "Waiting for a game", last_saved = "", notice = "", disk_cache = {},
     sound = false, low_space_gib = 5, fallback_root = "", settings = nil }
 local user_store = { initialized = false, ready = false, disk_json = nil, error = nil, disabled = false }
+-- Update notices (functions in 87-updates.lua). latest is the newest stable
+-- release GitHub reported; next_at is os.time() of the next automatic check.
+local updates = { latest = nil, checked_at = nil, next_at = nil, process = nil, failed = false, logged = nil }

@@ -27,6 +27,16 @@
   the default length.
 - Diagnostics report whether setup is complete and whether OBS has created
   the replay buffer.
+- OBS now tells you about new releases. Once a day, when no game is detected
+  and OBS is not recording or streaming, a hidden, low-priority `curl.exe`
+  asks GitHub for the latest stable release, sending nothing but the request
+  and the script version. A newer release shows an "Update
+  available" group at the top of Tools > Scripts with Install update (opens
+  the updater, which waits for OBS to close) and What's new. The answer is
+  cached, so restarting OBS does not repeat the request. Turn it off with
+  "Check for updates once a day", or use "Check for updates now".
+- The README and each release's notes explain the "Windows protected your PC"
+  warning for the unsigned Setup and how to check a download's SHA-256 hash.
 
 ## 0.8.0 - 2026-10-31
 

@@ -9,6 +9,7 @@ function script_defaults(settings)
 	obs.obs_data_set_default_int(settings, "editor_seconds", 0)
 	obs.obs_data_set_default_bool(settings, "editor_fullscreen", true)
 	obs.obs_data_set_default_bool(settings, "editor_enabled", true)
+	obs.obs_data_set_default_bool(settings, "update_checks", true)
 	obs.obs_data_set_default_string(settings, "game_capture_source", default_game_capture_source)
 	obs.obs_data_set_default_string(settings, "game_audio_source", default_game_audio_source)
 	obs.obs_data_set_default_string(settings, "output_root", default_output_root)
@@ -126,6 +127,8 @@ function script_load(settings)
 		obs.obs_data_array_release(data)
 	end
     obs.timer_add(controls.live_status_tick, 1000)
+	updates.load_cache()
+	obs.timer_add(updates.tick, 2000)
 end
 
 function script_save(settings)
@@ -139,6 +142,8 @@ end
 
 function script_unload()
     obs.timer_remove(controls.live_status_tick)
+	obs.timer_remove(updates.tick)
+	updates.stop()
     if user_store.directory and user_store.ready then
         user_store.write_text(user_store.directory .. "\\status.html",
             '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="2"><title>Replay automation</title><p>OBS replay automation is offline. Open OBS to resume live status.</p>')

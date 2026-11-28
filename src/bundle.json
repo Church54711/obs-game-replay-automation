@@ -10,5 +10,6 @@
   "75-user-settings.lua",
   "80-controls.lua",
   "85-setup-diagnostics.lua",
+  "87-updates.lua",
   "90-entrypoints.lua"
 ]

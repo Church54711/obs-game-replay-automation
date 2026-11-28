@@ -99,6 +99,9 @@ $releaseWorkflow = [System.IO.File]::ReadAllText($releaseWorkflowPath)
 Assert-Contains -Content $releaseWorkflow -Pattern 'package\.ps1' -Message 'Release workflow does not run the validated package builder.'
 Assert-Contains -Content $releaseWorkflow -Pattern 'gh release create' -Message 'Release workflow does not publish a GitHub Release.'
 Assert-Contains -Content $releaseWorkflow -Pattern 'obs-game-replay-automation-latest\.zip' -Message 'Release workflow does not create the stable latest-download alias.'
+Assert-Contains -Content $releaseWorkflow -Pattern '--notes-file \.github/release-notes\.md' -Message 'Release workflow does not add the install notes to the release.'
+$releaseNotes = [System.IO.File]::ReadAllText((Join-Path $ProjectRoot '.github\release-notes.md'))
+Assert-Contains -Content $releaseNotes -Pattern 'Run anyway' -Message 'Release notes do not explain the unsigned Setup warning.'
 
 $pagesWorkflow = [System.IO.File]::ReadAllText($pagesWorkflowPath)
 foreach ($action in @('actions/configure-pages@v5', 'actions/upload-pages-artifact@v4', 'actions/deploy-pages@v4')) {

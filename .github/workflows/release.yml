@@ -132,6 +132,7 @@ jobs:
           & gh release create $env:GITHUB_REF_NAME @assets `
             --verify-tag `
             --generate-notes `
+            --notes-file .github/release-notes.md `
             --latest `
             --title "OBS Game Replay Automation $env:VERSION"
           if ($LASTEXITCODE -ne 0) {

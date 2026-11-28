@@ -108,6 +108,7 @@ function controls.status_text()
 		.. "\nDestination: " .. (active_output_folder or output_root)
 		.. "\nBuffer: " .. (obs.obs_frontend_replay_buffer_active() and "Active" or "Inactive")
 		.. "\nLast save: " .. (controls.last_saved ~= "" and controls.last_saved or "None this session")
+		.. (updates.available() and ("\nUpdate available: version " .. updates.latest) or "")
 		.. (controls.storage_warning and ("\n" .. controls.storage_warning) or "")
 		.. (controls.fallback_warning and ("\n" .. controls.fallback_warning) or "")
 		.. (controls.source_warning and ("\n" .. controls.source_warning) or "")
@@ -120,6 +121,7 @@ function controls.refresh(props)
 	if property then obs.obs_property_set_description(property, controls.status_text()) end
 	controls.render_setup(props, controls.settings)
 	controls.update_status_controls(props)
+	updates.render(props)
 	local saved = obs.obs_properties_get(props, "editor_saved")
 	if saved then controls.fill_saved_rules(saved) end
 	return true
@@ -482,6 +484,7 @@ end
 -- Layout: what users need first (setup, status, basics) at the top; tuning and
 -- free-form rules behind "Show advanced settings".
 function controls.add_properties(props)
+	updates.add_properties(props)
 	controls.add_setup_properties(add_group(props, "group_setup", "Setup"))
 
 	local status = add_group(props, "group_status", "Status")

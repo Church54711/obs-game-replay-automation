@@ -3,9 +3,24 @@
 kernel32 = {
     GetTickCount64 = function() return fixture.now * 1000 end,
     OpenProcess = function(_, _, pid) if fixture.alive[pid] then return { pid = pid } end end,
-    GetExitCodeProcess = function(handle, code) code[0] = fixture.alive[handle.pid] and 259 or 0; return 1 end,
+    GetExitCodeProcess = function(handle, code) code[0] = fixture.alive[handle.pid] and 259 or (fixture.exit_codes[handle.pid] or 0); return 1 end,
     CloseHandle = function() fixture.closed = fixture.closed + 1; return 1 end,
+    TerminateProcess = function(handle) fixture.alive[handle.pid] = false; fixture.terminated = fixture.terminated + 1; return 1 end,
+    WaitForSingleObject = function() return 0 end,
 }
+-- Update checks: no process or network. The fake curl is pid 50.
+updates.locations = function() return { system = [[C:\Windows\System32]], temp = [[C:\Temp\]], pid = 7 } end
+updates.spawn = function(application, command, directory)
+    if fixture.spawn_fails then return nil end
+    table.insert(fixture.spawned, { application = application, command = command, directory = directory })
+    fixture.alive[50] = true
+    return { pid = 50 }
+end
+updates.read_output = function(path) fixture.read_path = path; return fixture.update_response end
+updates.remove_output = function(path) table.insert(fixture.removed, path) end
+updates.has_launcher = function() return fixture.launcher end
+updates.open_url = function(url) fixture.opened = url; return true end
+updates.start_updater = function(path) fixture.updater = path; return true end
 directory_exists = function(path) return path == [[C:\Replays]] or path == [[D:\Replays]] end
 get_foreground_game_window = function() return fixture.foreground end
 read_file = function() return fixture.raw end
@@ -20,7 +35,13 @@ function fixture.reset()
     controls.last_saved = ""; controls.save_requested_at = nil; controls.notice = ""; controls.fallback_root = ""
     controls.active_info = nil; controls.last_detected = nil; controls.storage_warning = nil
     -- Like OBS, the dialog settings start with the script defaults.
-    controls.settings = { output_root = [[C:\Replays]], game_capture_source = "Game Capture", game_audio_source = "Game Audio" }
+    controls.settings = { output_root = [[C:\Replays]], game_capture_source = "Game Capture", game_audio_source = "Game Audio",
+        update_checks = true }
+    updates.latest, updates.checked_at, updates.next_at, updates.process = nil, nil, nil, nil
+    updates.failed, updates.logged, updates.start_error, updates.installed = false, nil, nil, "0.9.0"
+    fixture.spawned, fixture.removed, fixture.exit_codes, fixture.terminated = {}, {}, {}, 0
+    fixture.update_response, fixture.launcher, fixture.spawn_fails = nil, true, false
+    fixture.opened, fixture.read_path, fixture.updater = nil, nil, nil
     controls.low_space_gib = 5; controls.sound = false; controls.last_storage_warning = nil
     controls.editor_loaded_key = nil; controls.write_probe = nil; controls.write_probe_root = nil
     controls.message = "Waiting for a game"; fixture.scene = nil
@@ -311,8 +332,9 @@ end
 fixture.test("panel groups every stored preference and hides advanced settings by default", function()
     controls.settings.show_advanced = false
     local props = script_properties()
-    assert(top_level_names(props) == "group_setup,group_status,group_basics,group_games,show_advanced,group_advanced,group_maintenance",
+    assert(top_level_names(props) == "group_update,group_setup,group_status,group_basics,group_games,show_advanced,group_advanced,group_maintenance",
         "Unexpected layout: " .. top_level_names(props))
+    assert(not props.group_update.visible, "Update group shown with no update")
     for key in pairs(user_store.fields) do
         -- Editor rules are edited through the editor fields, not as raw text.
         if key ~= "ui_game_overrides" then assert(obs.obs_properties_get(props, key), "Preference has no control: " .. key) end
@@ -692,6 +714,152 @@ fixture.test("the checklist reports a preferences error that stops automation", 
     local text = controls.setup_text()
     user_store.error = nil
     assert(text:find("Automation is stopped: Settings file is corrupt", 1, true) and not text:find("Setup complete", 1, true), text)
+end)
+
+-- Update notices. Production parses with OBS's JSON reader; this stand-in
+-- reads flat string and boolean members, enough for the release fields used.
+local function with_release_parser(run)
+    local original = obslua.obs_data_create_from_json
+    obslua.obs_data_create_from_json = function(json)
+        local data = {}
+        for key, value in json:gmatch('"([%w_]+)":"([^"]*)"') do data[key] = value end
+        for key, value in json:gmatch('"([%w_]+)":(%a+)') do data[key] = value == "true" end
+        return data
+    end
+    local ok, err = pcall(run)
+    obslua.obs_data_create_from_json = original
+    if not ok then error(err, 0) end
+end
+local function release(tag, prerelease)
+    return '{"html_url":"https://example.invalid","tag_name":"' .. tag .. '","draft":false,"prerelease":'
+        .. tostring(prerelease == true) .. ',"body":"Notes"}'
+end
+local function finish_fake_curl(exit_code)
+    fixture.alive[50] = false; fixture.exit_codes[50] = exit_code or 0
+    updates.tick()
+end
+fixture.test("update versions compare as numbers and reject prerelease tags", function()
+    assert(updates.is_newer("0.10.0", "0.9.0") and updates.is_newer("1.0.0", "0.99.99") and updates.is_newer("v0.9.1", "0.9.0"))
+    assert(not updates.is_newer("0.9.0", "0.9.0") and not updates.is_newer("0.8.9", "0.9.0"))
+    assert(not updates.parse("1.0.0-beta.1") and not updates.parse("1.0") and not updates.parse("1234567.0.0") and not updates.parse(nil))
+end)
+fixture.test("a due check runs curl hidden and a newer release appears at the top of the panel", function()
+    updates.next_at = os.time() - 1
+    updates.tick()
+    assert(#fixture.spawned == 1, "Due check did not start")
+    local run = fixture.spawned[1]
+    assert(run.application == [[C:\Windows\System32\curl.exe]] and run.directory == [[C:\Temp\]], run.application)
+    for _, part in ipairs({"curl.exe -q ", "--proto =https --proto-redir =https", "--max-time 20",
+        "--user-agent obs-game-replay-automation/0.9.0", "--output obs-game-replay-update-7-",
+        " https://api.github.com/repos/Church54711/obs-game-replay-automation/releases/latest"}) do
+        assert(run.command:find(part, 1, true), "Command is missing " .. part .. ": " .. run.command)
+    end
+    updates.tick()
+    assert(#fixture.spawned == 1, "A second check started while one was running")
+    fixture.update_response = release("v0.10.0")
+    with_release_parser(function() finish_fake_curl(0) end)
+    local output = fixture.removed[1]
+    assert(output and output:find([[C:\Temp\obs-game-replay-update-7-]], 1, true) and fixture.read_path == output, tostring(output))
+    assert(updates.latest == "0.10.0" and updates.available() and not updates.failed)
+    assert(math.abs(updates.next_at - (os.time() + 86400)) <= 2, "Next check is not a day away")
+    assert(fixture.logs[#fixture.logs]:find("0.10.0 is available", 1, true), fixture.logs[#fixture.logs])
+    updates.tick()
+    assert(#fixture.spawned == 1, "Checked again before a day passed")
+
+    local props = script_properties()
+    assert(props._order[1].name == "group_update" and props.group_update.visible)
+    local text = obs.obs_properties_get(props, "update_text").text
+    assert(text:find("Version 0.10.0 is available (you have 0.9.0)", 1, true) and text:find("close OBS", 1, true), text)
+    assert(obs.obs_properties_get(props, "install_update").visible)
+    assert(controls.status_text():find("Update available: version 0.10.0", 1, true))
+    obs.obs_properties_get(props, "install_update").callback(props)
+    assert(fixture.updater == "Update OBS Game Replay Automation.cmd" and fixture.opened == nil, tostring(fixture.updater))
+    assert(controls.notice:find("close OBS and choose Retry", 1, true), controls.notice)
+    -- Without the installed updater, the group offers the release page instead.
+    fixture.launcher = false; controls.refresh(props)
+    assert(not obs.obs_properties_get(props, "install_update").visible)
+    assert(obs.obs_properties_get(props, "update_notes").text == "Open the 0.10.0 release page")
+    obs.obs_properties_get(props, "update_notes").callback(props)
+    assert(fixture.opened == "https://github.com/Church54711/obs-game-replay-automation/releases/tag/v0.10.0", tostring(fixture.opened))
+end)
+fixture.test("automatic checks can be turned off, and a failed check retries hours later", function()
+    controls.settings.update_checks = false
+    updates.next_at = os.time() - 1
+    updates.tick()
+    assert(#fixture.spawned == 0, "Disabled checks still ran")
+    controls.settings.update_checks = true
+    updates.tick(); finish_fake_curl(22)
+    assert(updates.failed and updates.latest == nil and #fixture.removed == 1)
+    assert(math.abs(updates.next_at - (os.time() + 21600)) <= 2, "Failure did not schedule a retry")
+    local props = script_properties()
+    assert(not props.group_update.visible)
+end)
+fixture.test("a stuck check is stopped after its timeout", function()
+    updates.next_at = os.time() - 1
+    updates.tick()
+    fixture.now = fixture.now + 10; updates.tick()
+    assert(updates.process and fixture.terminated == 0, "Check stopped too early")
+    -- Stopping never waits on the video thread; the next tick cleans up.
+    fixture.now = fixture.now + 25; updates.tick()
+    assert(updates.process and fixture.terminated == 1, "Stuck check was not stopped")
+    updates.tick()
+    assert(updates.process == nil and updates.failed and #fixture.removed == 1 and fixture.read_path == nil)
+end)
+fixture.test("automatic checks wait while a game is detected", function()
+    updates.next_at = os.time() - 1
+    fixture.select()
+    updates.tick()
+    assert(#fixture.spawned == 0, "Checked during a game")
+    clear_active_game_state()
+    updates.tick()
+    assert(#fixture.spawned == 1, "Check did not run after the game")
+end)
+fixture.test("check now reports the result, and same or older releases show nothing", function()
+    local function check(response)
+        fixture.update_response = response
+        updates.check_now()
+        assert(controls.notice:find("Checking for updates", 1, true), controls.notice)
+        finish_fake_curl(0)
+    end
+    with_release_parser(function()
+        fixture.select() -- an explicit check runs even during a game
+        check(release("v0.9.0"))
+        assert(controls.notice == "You have the latest version (0.9.0).", controls.notice)
+        check(release("v0.8.0"))
+        assert(not updates.available() and not script_properties().group_update.visible)
+        check(release("v1.0.0", true))
+        assert(controls.notice:find("Could not check for updates", 1, true) and updates.latest == "0.8.0", controls.notice)
+        check(release("v0.9.1"))
+        assert(controls.notice:find("0.9.1 is available", 1, true), controls.notice)
+    end)
+    fixture.spawn_fails = true; updates.check_now()
+    assert(controls.notice:find([[could not run curl.exe from C:\Windows\System32]], 1, true), controls.notice)
+    updates.installed = "@" .. "PACKAGE_VERSION@"
+    assert(not updates.enabled())
+    updates.check_now()
+    assert(controls.notice == "Update checks need a released build", controls.notice)
+end)
+fixture.test("a cached answer shows without a request and sets the next check", function()
+    local exists, read = user_store.exists, obslua.obs_data_create_from_json_file
+    local cached = nil
+    user_store.directory, user_store.path = [[C:\Settings]], [[C:\Settings\settings.json]]
+    user_store.exists = function(path) return path == [[C:\Settings\update-check.json]] end
+    obslua.obs_data_create_from_json_file = function() return cached end
+    local ok, err = pcall(function()
+        local now = os.time()
+        cached = { latestVersion = "0.10.0", checkedAt = now - 3600 }
+        updates.load_cache()
+        assert(updates.available() and updates.next_at == now - 3600 + 86400, "Fresh cache was not used")
+        cached = { latestVersion = "0.10.0", checkedAt = now - 90000 }
+        updates.load_cache()
+        assert(math.abs(updates.next_at - (now + 60)) <= 2, "Stale cache did not schedule a check")
+        cached = { latestVersion = "0.10.0", checkedAt = now + 5000 }
+        updates.load_cache()
+        assert(math.abs(updates.next_at - (now + 60)) <= 2, "Future timestamp blocked checks")
+    end)
+    user_store.exists, obslua.obs_data_create_from_json_file = exists, read
+    user_store.directory, user_store.path = nil, nil
+    if not ok then error(err, 0) end
 end)
 
 prune_game_identities(true)

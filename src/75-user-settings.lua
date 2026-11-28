@@ -17,7 +17,7 @@ user_store.fields = {
     stop_replay_buffer_when_game_exits="bool", game_exit_stop_delay_seconds="int",
     default_replay_seconds="int", game_rules="string", game_overrides="string",
     excluded_exes="string", ui_game_overrides="string", save_sound="bool",
-    low_space_gib="int", fallback_root="string",
+    low_space_gib="int", fallback_root="string", update_checks="bool",
 }
 user_store.bounds = {
     poll_interval_ms={500,10000}, minimum_window_area_percent={0,100},
