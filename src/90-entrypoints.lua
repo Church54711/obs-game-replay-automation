@@ -1,12 +1,12 @@
 function script_description()
-	return "Automatically points the Game Capture and Application Audio Capture sources at the foreground game, routes each saved replay into a per-game folder, and manages the replay buffer. Empty folders are not created merely by detecting a fullscreen app."
+	return "Points Game Capture and Application Audio Capture at the game you are playing, starts the replay buffer, and saves each replay into a folder named after the game. Work through Setup below once; after that it runs on its own."
 end
 
 function script_defaults(settings)
     obs.obs_data_set_default_int(settings, "default_replay_seconds", 0)
     obs.obs_data_set_default_string(settings, "game_overrides", "")
 	obs.obs_data_set_default_int(settings, "low_space_gib", 5)
-	obs.obs_data_set_default_int(settings, "editor_seconds", 120)
+	obs.obs_data_set_default_int(settings, "editor_seconds", 0)
 	obs.obs_data_set_default_bool(settings, "editor_fullscreen", true)
 	obs.obs_data_set_default_bool(settings, "editor_enabled", true)
 	obs.obs_data_set_default_string(settings, "game_capture_source", default_game_capture_source)
@@ -29,50 +29,6 @@ end
 function script_properties()
 	local props = obs.obs_properties_create()
 	controls.add_properties(props)
-
-	local game_capture_prop = obs.obs_properties_add_list(
-		props,
-		"game_capture_source",
-		"Game Capture source",
-		obs.OBS_COMBO_TYPE_EDITABLE,
-		obs.OBS_COMBO_FORMAT_STRING
-	)
-	local game_audio_prop = obs.obs_properties_add_list(
-		props,
-		"game_audio_source",
-		"Application Audio Capture source",
-		obs.OBS_COMBO_TYPE_EDITABLE,
-		obs.OBS_COMBO_FORMAT_STRING
-	)
-
-	local sources = obs.obs_enum_sources()
-	if sources ~= nil then
-		for _, source in ipairs(sources) do
-			local source_id = obs.obs_source_get_unversioned_id(source) or ""
-			local name = obs.obs_source_get_name(source)
-			if source_id == "game_capture" then
-				obs.obs_property_list_add_string(game_capture_prop, name, name)
-			elseif source_id == "wasapi_process_output_capture" then
-				obs.obs_property_list_add_string(game_audio_prop, name, name)
-			end
-		end
-		obs.source_list_release(sources)
-	end
-
-	obs.obs_properties_add_path(props, "output_root", "Root clip folder", obs.OBS_PATH_DIRECTORY, "", default_output_root)
-	obs.obs_properties_add_int(props, "poll_interval_ms", "Poll interval (ms)", 500, 10000, 100)
-	obs.obs_properties_add_int(props, "minimum_window_area_percent", "Minimum foreground window size (%)", 0, 100, 1)
-	obs.obs_properties_add_bool(props, "fullscreen_only", "Only activate for fullscreen games")
-	obs.obs_properties_add_int(props, "fullscreen_min_coverage_percent", "Fullscreen monitor coverage (%)", 1, 100, 1)
-	obs.obs_properties_add_int(props, "stable_poll_count", "Stable polls before switching", 1, 10, 1)
-	obs.obs_properties_add_int(props, "match_priority", "OBS window match priority (0 title, 1 class, 2 exe)", 0, 2, 1)
-	obs.obs_properties_add_bool(props, "start_replay_buffer", "Start replay buffer when a game is detected")
-	obs.obs_properties_add_bool(props, "restart_replay_buffer_on_game_change", "Restart replay buffer when switching game folders")
-	obs.obs_properties_add_bool(props, "stop_replay_buffer_when_game_exits", "Stop replay buffer when tracked game exits")
-	obs.obs_properties_add_int(props, "game_exit_stop_delay_seconds", "Game-exit stop delay (seconds)", 0, 3600, 1)
-	obs.obs_properties_add_text(props, "game_rules", "Game folder overrides: exe.exe|optional title text=Folder Name", obs.OBS_TEXT_MULTILINE)
-	obs.obs_properties_add_text(props, "excluded_exes", "Ignored executable names", obs.OBS_TEXT_MULTILINE)
-
 	return props
 end
 
@@ -154,6 +110,9 @@ end
 
 function script_load(settings)
 	script_update(settings)
+	-- The saved-rule selection persists; start from it so opening the dialog
+	-- does not reload that rule over the editor's unapplied values.
+	controls.editor_loaded_key = obs.obs_data_get_string(settings, "editor_saved")
 	obs.obs_frontend_add_event_callback(on_frontend_event)
 	for _, action in ipairs({{"pause", "Pause replay automation", controls.pause}, {"resume", "Resume replay automation", controls.resume},
 		{"ignore", "Ignore current game for this session", controls.ignore}, {"save", "Save replay with confirmation", controls.save_replay},

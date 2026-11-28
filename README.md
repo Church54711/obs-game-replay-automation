@@ -5,8 +5,8 @@ the foreground fullscreen game, points Game Capture and Application Audio
 Capture at that game, routes saved replays into per-game folders, and manages
 the replay buffer. Merely detecting a fullscreen app does not create a folder.
 
-Version 0.8.0 targets installed OBS Studio on Windows x64. Automated runtime
-tests cover OBS Studio 32.2.2 and 33.0.1 in Simple and Advanced output modes.
+Version 0.9.0 targets installed OBS Studio on Windows x64. Automated runtime
+tests cover OBS Studio 32.2.2 and 33.0.3 in Simple and Advanced output modes.
 The normal setup flow installs
 into the detected OBS Studio folder under Program Files and requests
 administrator permission.
@@ -21,10 +21,22 @@ OBS folder. Fresh installations offer a replay-folder chooser; upgrades keep
 the existing configuration exactly. Daily update notifications are optional.
 
 Setup adds Start Menu shortcuts and an entry in Windows **Settings > Apps >
-Installed apps**. On a first install, follow the last setup page to add the Lua
-script in **OBS > Tools > Scripts**, then use the first-run checks described below.
-This project is an OBS Lua script, so OBS must load it through Tools > Scripts.
-There is no native plugin DLL to discover automatically.
+Installed apps**. On a first install it also adds the script to your current
+OBS scene collection, so there is nothing to browse for. Open OBS, go to
+**Tools > Scripts > game-replay-auto.lua**, and follow the **Setup** checklist
+at the top. Each remaining step has its own button.
+
+Setup can only do this when OBS has been opened at least once, because the
+scene collection does not exist before then. It uses the collection OBS will
+open next, matched by name as OBS does. It only inserts the script entry
+and leaves the rest of the file exactly as OBS wrote it, keeping a
+`.before-game-replay.bak` copy. It never adds a second copy if the collection
+already loads one, and it leaves collections alone when OBS keeps them in a
+custom location. The last page tells you when you need to add or replace the
+script yourself. Upgrades never re-add a script you removed; reinstalling after
+an uninstall loads it again. Clear **Load the script in OBS for me** in
+Setup to skip this step. This project is an OBS Lua script, so OBS loads it
+through Tools > Scripts. There is no native plugin DLL.
 
 Uninstall with OBS closed. Uninstall removes the automation's runtime files and
 its exact script registration from existing scene collections. It keeps replay
@@ -46,8 +58,9 @@ The ZIP package is also available:
    accept the default Videos\OBS Replays folder.
 6. Choose whether setup should enable a limited-privilege daily update
    notification. It is enabled by default when you press Enter.
-7. In OBS, open Tools > Scripts, click +, and select the exact Lua path printed
-   by setup.
+7. Open OBS. Setup adds the script to your current scene collection; if it
+   printed a "Final OBS step" instead, open Tools > Scripts, click +, and select
+   the exact Lua path it printed.
 
 The installer verifies that the selected replay folder is writable from the
 same elevated context OBS will use. It stops with a clear message if OBS is
@@ -62,7 +75,8 @@ For an unattended install from an already elevated PowerShell:
     .\install.ps1 -OutputRoot "D:\OBS Replays" -EnableUpdateChecks -NonInteractive
 
 Use -ObsRoot for a nonstandard installed OBS location, or -ScriptsDir to supply
-the final OBS scripts directory directly.
+the final OBS scripts directory directly. Add -SkipScriptRegistration to leave
+your scene collections untouched and add the script yourself.
 
 The EXE also accepts `/OBSROOT="D:\OBS Studio"`,
 `/OBSCONFIGROOT="D:\OBS settings\obs-studio"`, `/REPLAYROOT="D:\Replays"`,
@@ -71,7 +85,8 @@ for portable OBS (`<OBS folder>\config\obs-studio`) or another Windows account.
 Close OBS yourself; Setup never force-closes it. Existing managed installations
 must be uninstalled before changing their script or OBS configuration location.
 For unattended setup, add `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` and run from
-an elevated terminal. `/CURRENTUSER` supports writable portable OBS locations;
+an elevated terminal. `/MERGETASKS="!registerscript"` skips adding the script to
+the current scene collection. `/CURRENTUSER` supports writable portable OBS locations;
 the default installation into Program Files requires administrator permission.
 
 Fresh installs use `data\scripts\obs-game-replay-automation` inside the OBS
@@ -112,42 +127,70 @@ The active game scene needs these sources:
 - Game Capture: a Game Capture source named Game Capture.
 - Game Audio: an Application Audio Capture source named Game Audio.
 
-The names can be changed in Tools > Scripts. The script warns and keeps retrying if
-a source is missing, so adding the source later does not require restarting
-OBS.
+The names can be changed under **Basics** in Tools > Scripts. The script warns
+and keeps retrying if a source is missing, so adding the source later does not
+require restarting OBS. The Setup checklist can create both sources for you.
 
-## Controls, status, and hotkeys
+## The Tools > Scripts panel
 
-Open **Tools > Scripts > game-replay-auto.lua**. The status panel reports the
-detected game, destination, buffer state, last confirmed clip, and warnings.
-Click **Refresh status** for a current snapshot; action buttons also refresh it.
-**Open live status** opens a local page that refreshes every second while OBS
-runs. It includes the same status and setup checks without a network server.
-The Scripts property panel remains a snapshot; the HTML page is the live view.
-It contains your paths and game names, so use the diagnostic report for sharing.
+Open **Tools > Scripts > game-replay-auto.lua**. The panel is grouped so the
+things you need first are at the top:
 
-**Check setup and folder writing** checks capture source types, membership in the
-current scene, destination writing, replay-buffer configuration, replay length,
-and whether the Save replay hotkey is assigned. **Add missing capture sources**
-creates or reuses only the selected sources in the current scene and refuses
-conflicting names or changes during recording/streaming. **Create the selected
-replay folder** is an explicit action; detection never creates empty game folders.
-Enable Replay Buffer in OBS Settings > Output and assign hotkeys yourself.
+1. **Setup** lists anything that stops automation from saving clips, with the
+   fix for each item. Once everything passes it shrinks to one line:
+   "Setup complete".
+2. **Status** shows the detected game, destination, buffer state, last
+   confirmed clip, and warnings, plus the everyday buttons.
+3. **Basics**: clip folder, the two capture sources, replay length,
+   fullscreen-only, and the save sound.
+4. **Per-game settings**: the per-game editor.
+5. **Show advanced settings** reveals detection tuning, replay-buffer behavior,
+   storage warnings, the fallback folder, and the free-form rule fields.
+6. **Settings and diagnostics**: import/export, live status, and the
+   diagnostic report.
 
-**Export diagnostic report** writes diagnostics.json beside the user settings.
-It includes script/OBS versions and health flags, with no personal paths, game
-names, source names, scene data, or raw OBS logs.
+The panel is a snapshot. Click **Refresh status** for a current one; every
+button also refreshes it. Hover the info icon beside a setting for an
+explanation.
 
-- **Pause automation** stops a buffer owned by this script and clears its capture
-  targets. A buffer you started yourself is left running.
-- **Resume / clear session ignores** resumes automatic detection, clears manual
-  stop suppression and session-only ignores, and retains permanent exclusions.
-- **Ignore current game for this session** suppresses that game process until
-  Resume or script reload. It does not change your permanent configuration.
+### Setup checklist
+
+Each failing item shows only the button that fixes it:
+
+- **Add missing capture sources to the current scene** creates or reuses only
+  the selected sources. It refuses names already used by another kind of source,
+  and it refuses while you are recording or streaming.
+- **Create the clip folder** is an explicit action; detection never creates
+  empty game folders.
+- **Turn on the replay buffer in this OBS profile** sets the same option as
+  Settings > Output > Replay Buffer. OBS only creates the replay buffer when it
+  starts, so restart OBS afterwards. The checklist says so until it is ready.
+  OBS has no replay buffer for the Lossless or Custom Output (FFmpeg) recording
+  formats.
+- **Check setup again** also writes and deletes a test file in the clip folder.
+
+While setup is incomplete, the checklist also suggests assigning a save hotkey.
+
+### Status buttons
+
 - **Save replay now** requests one save and warns if OBS has not confirmed it
   within 30 seconds. OBS 33's save-start event also monitors native save requests.
 - **Open last saved clip** opens the actual path returned by OBS in your default
   media player. It never guesses the filename.
+- **Pause automation** stops a buffer owned by this script and clears its capture
+  targets. A buffer you started yourself is left running.
+- **Resume / clear session ignores** appears while automation is paused or a
+  game is ignored. It resumes automatic detection, clears manual stop
+  suppression and session-only ignores, and keeps permanent exclusions.
+- **Ignore current game for this session** suppresses that game process until
+  Resume or script reload. It does not change your permanent configuration.
+- **Never capture** permanently excludes the app that triggered automation by
+  mistake. The button names the app it will exclude. It saves per-game rules,
+  so you can undo it in the per-game editor, and it also turns off that app's
+  title-specific rules; re-allowing the app tells you which of those are still
+  off. Java apps (`javaw.exe`) are excluded by window title only, so other Java
+  games keep working. If a different app was detected after the panel was drawn,
+  the first click only updates the button so you can check it.
 
 Assign shortcuts under **Settings > Hotkeys**: Pause replay automation, Resume
 replay automation, Ignore current game for this session, Save replay with
@@ -158,29 +201,51 @@ Stopping the replay buffer manually suppresses automatic restart for the
 tracked game. Resume explicitly clears that suppression. Automation only stops
 or restarts buffers it started; manual buffers retain user ownership.
 
-Enable **Play a sound after a confirmed replay save** for an optional Windows
+Enable **Play a sound when a replay is saved** for an optional Windows
 notification sound. Save confirmation is always shown in status and the OBS log;
-there are no desktop toast popups. **Warn below free space** defaults to 5 GiB;
-0 disables the low-space threshold. Warnings never delete clips or change quality.
+there are no desktop toast popups. **Low-space warning** (advanced) defaults
+to 5 GiB; 0 disables the low-space threshold. Warnings never delete clips or
+change quality.
 
-The optional **fallback replay folder** is disabled by default. When configured,
-it is used only if the selected primary directory is unavailable and the fallback
-already exists. Routing returns to the primary when it becomes available. Low
-free space alone produces a warning, not an automatic destination change.
+The optional **fallback clip folder** (advanced) is disabled by default. When
+configured, it is used only if the selected primary directory is unavailable and
+the fallback already exists. Routing returns to the primary when it becomes
+available. Low free space alone produces a warning, not an automatic destination
+change.
+
+### Live status and diagnostics
+
+**Open live status page** opens a local page that refreshes every second while
+OBS runs. It includes the same status and setup checks without a network server.
+It contains your paths and game names, so use the diagnostic report for sharing.
+
+**Export diagnostic report** writes diagnostics.json beside the user settings.
+It includes script/OBS versions and health flags, with no personal paths, game
+names, source names, scene data, or raw OBS logs.
 
 ## Per-game editor
 
-Focus a game, return to Tools > Scripts, then choose **Use current game**. Edit
-the executable, optional title match, folder name, duration, fullscreen policy,
-and **Allow this game**, then click **Apply game settings**. Alternatively, type
-an executable name directly. Use a title match to distinguish games sharing
-`javaw.exe`; current-game selection suggests the title for Java games.
+Pick a rule from **Saved game rules**, or focus a game, return to Tools >
+Scripts, and click **Use current game**. Edit the executable, optional title
+match, folder name, replay length, fullscreen policy, and **Allow this game**,
+then click **Apply game settings**. You can also type an executable name
+directly. Use a title match to distinguish games sharing `javaw.exe`;
+current-game selection suggests the title for Java games.
+
+Leave the folder name blank and set the replay length to 0 to use the
+defaults: the values of a matching Advanced per-game rule if there is one,
+otherwise a folder named after the game and your default replay length. Those
+rules then follow later changes to the defaults. **Use current game** leaves the folder blank unless a rule
+already sets one, and tells you which folder the game's clips go to now.
+Choosing **New rule** clears the editor.
 
 Editor rules are saved in the shared user settings file. They override matching
 advanced per-game rules for folder, duration, fullscreen, and enabled state,
-while retaining options such as the hook policy. **Remove this editor rule**
+while retaining options such as the hook policy. **Remove this rule**
 restores advanced/default behavior. Clearing **Allow this game** adds a permanent
 exclusion; enabling it opts the match back in. **Apply** commits editor changes.
+Selecting a saved rule loads it into the editor; unapplied edits are discarded
+only when you pick a different rule.
 
 ## Replay reliability
 
@@ -235,8 +300,10 @@ the final route and starts or retargets the replay buffer. The per-game folder,
 including any date subfolders from your OBS filename format, is created by OBS
 only when a replay is actually saved.
 
-Executable names in Ignored executable names never trigger automation. During
-migration, entries saved under Tools > Scripts and entries in the sidecar config are merged.
+Executables listed under **Ignored apps** (advanced settings) never trigger
+automation. **Never capture current app** in the Status group is the quickest way
+to exclude one. During migration, entries saved under Tools > Scripts and entries
+in the sidecar config are merged.
 Use the executable name shown in the OBS log; for example, 64-bit MPC-HC is
 `mpc-hc64.exe`, not `mpc-hc.exe`. MPC-HC, Moonlight, Snipping Tool, and the
 ChatGPT/Codex desktop process are ignored by default. To intentionally capture
@@ -244,7 +311,8 @@ an ignored executable, opt it back in explicitly:
 
     moonlight.exe=enabled=true
 
-Enter that rule in Advanced per-game overrides in Tools > Scripts.
+Enter that rule in **Advanced per-game rules** (under Show advanced settings),
+or select the app in the per-game editor and tick **Allow this game**.
 
 ## Updates
 
@@ -306,8 +374,8 @@ automatic rollback after a later OBS/game runtime problem.
 
 ## Advanced rules
 
-Use Game folder overrides for executable/title-to-folder mappings, and Advanced
-per-game overrides for behavior:
+Under **Show advanced settings**, use **Game folder names** for
+executable/title-to-folder mappings, and **Advanced per-game rules** for behavior:
 
     game.exe|optional title=My Game
     game.exe=replay_seconds=120;fullscreen_only=false;enabled=true
@@ -328,7 +396,7 @@ Only opt a game in when its anti-cheat blocks normal Game Capture:
 
 The script manages this Game Capture setting whenever it selects a game. Do not
 use the source's OBS checkbox as a global setting; put the exception in the
-Advanced per-game overrides field so it follows the correct game.
+Advanced per-game rules field so it follows the correct game.
 
 While OBS is idle with no game actively tracked, the normal poll also aligns a
 saved target's direct/helper policy with the matching per-game override.
@@ -375,7 +443,7 @@ portable compiler can be prepared with `tests/get-inno-setup.ps1 -Destination
 
 With OBS closed, test the actual setup and uninstaller in temporary folders:
 
-    .\tests\windows-setup-tests.ps1 -SetupPath ".\dist\obs-game-replay-automation-0.8.0-setup.exe"
+    .\tests\windows-setup-tests.ps1 -SetupPath ".\dist\obs-game-replay-automation-0.9.0-setup.exe"
 
 This uses a temporary per-user Installed Apps entry, refuses to replace an
 existing per-user installation, and leaves the real OBS installation untouched.
@@ -388,8 +456,8 @@ The repository validates every push and pull request on a GitHub-hosted Windows
 runner. To publish, update VERSION, manifest.json, and CHANGELOG.md together,
 commit the change, and push the matching tag:
 
-    git tag v0.8.0
-    git push origin v0.8.0
+    git tag v0.9.0
+    git push origin v0.9.0
 
 The release workflow reruns package validation, rejects a mismatched tag,
 builds/tests the setup EXE, publishes the versioned EXE and ZIP with checksums, creates stable latest-download aliases
@@ -423,16 +491,21 @@ without warranty. See LICENSE for the complete terms.
 
 ## Troubleshooting
 
+- If setup is not finished, the Setup checklist at the top of Tools > Scripts
+  names the missing step and offers a button for it.
 - If a game does not trigger, confirm it covers at least the configured
-  fullscreen percentage or add a per-game fullscreen_only=false override.
+  fullscreen percentage, or clear **Require fullscreen for this game** for it in
+  the per-game editor.
 - If OBS reports a missing source, confirm the source name and source type.
 - If setup says OBS is running, exit OBS from its File menu or system tray and
   run setup again.
-- If the replay root is unavailable, choose an existing path in Tools > Scripts.
-- If a utility triggers unexpectedly, copy its exact executable name from the
-  OBS log into Ignored executable names in Tools > Scripts.
+- If the clip folder is unavailable, choose an existing path under Basics or
+  click **Create the clip folder** in the Setup checklist.
+- If a utility triggers unexpectedly, click **Never capture current app** while
+  it is detected, or add its exact executable name from the OBS log to
+  **Ignored apps**.
 - If a protected game is black in Game Capture, add only that executable under
-  Advanced per-game overrides with anti_cheat_hook=true.
+  Advanced per-game rules with anti_cheat_hook=true.
 - If an update is found while OBS is open, close OBS and launch Check for
   Updates again from the Start Menu.
 - If GitHub cannot be reached, the installed version continues working; retry

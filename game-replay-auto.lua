@@ -16,6 +16,7 @@ local required_obs_functions = {
 	"config_has_user_value",
 	"config_remove_value",
 	"config_save",
+	"config_save_safe",
 	"config_set_bool",
 	"config_set_int",
 	"config_set_string",
@@ -60,8 +61,14 @@ local required_obs_functions = {
 	"obs_properties_add_text",
 	"obs_properties_create",
 	"obs_properties_get",
+	"obs_properties_add_group",
+	"obs_property_list_add_int",
 	"obs_property_list_add_string",
+	"obs_property_list_clear",
 	"obs_property_set_description",
+	"obs_property_set_long_description",
+	"obs_property_set_modified_callback",
+	"obs_property_set_visible",
 	"obs_source_get_name",
 	"obs_source_get_settings",
 	"obs_source_get_unversioned_id",
@@ -2153,6 +2160,9 @@ function user_store.transfer(importing)
                 local data = obs.obs_data_get_array(controls.settings, "hotkey_" .. name)
                 obs.obs_hotkey_load(hotkey.id, data); obs.obs_data_array_release(data)
             end
+            -- Imported rules replace the editor's source; start the editor fresh.
+            controls.select_saved_rule(controls.settings, "")
+            controls.reset_editor(controls.settings)
             controls.notice = user_store.error or "Settings imported; previous file retained as a backup"
         else controls.notice = problem .. "; import did not change your settings" end
         if document then obs.obs_data_release(document) end
@@ -2288,24 +2298,198 @@ end
 function controls.refresh(props)
 	local property = obs.obs_properties_get(props, "automation_status")
 	if property then obs.obs_property_set_description(property, controls.status_text()) end
-    local setup = obs.obs_properties_get(props, "setup_status")
-    if setup then obs.obs_property_set_description(setup, controls.setup_text()) end
+	controls.render_setup(props, controls.settings)
+	controls.update_status_controls(props)
+	local saved = obs.obs_properties_get(props, "editor_saved")
+	if saved then controls.fill_saved_rules(saved) end
 	return true
+end
+function controls.update_status_controls(props)
+	local pause, resume = obs.obs_properties_get(props, "pause"), obs.obs_properties_get(props, "resume")
+	local has_ignores = next(controls.ignored) ~= nil or replay_state.paused_process ~= nil
+	if pause then obs.obs_property_set_visible(pause, not controls.paused) end
+	if resume then obs.obs_property_set_visible(resume, controls.paused or has_ignores) end
+	local never = obs.obs_properties_get(props, "never_capture")
+	if never then
+		obs.obs_property_set_description(never, controls.never_capture_label())
+		-- Remember what the button says; a click acts only on that app.
+		controls.never_capture_shown = controls.never_capture_key()
+	end
+end
+
+-- Editor rules are stored as one line per match in ui_game_overrides:
+--   game.exe|optional title=folder=Name;replay_seconds=120;fullscreen_only=true;enabled=true
+-- Omitted folder/length values fall back to automatic naming and the default.
+function controls.rule_key(exe, title)
+	return exe .. ((title or "") ~= "" and ("|" .. title) or "")
+end
+-- Any executable name a rule line can store. Never capture and the editor
+-- share it, so every saved rule can also be edited and removed.
+function controls.valid_rule_exe(exe)
+	return exe:match("%.exe$") ~= nil and exe:sub(1, 1) ~= "#" and not exe:find('[|=;\r\n/:*?"<>]')
+		and not exe:find(string.char(92), 1, true)
+end
+-- Detection matches rules against the window title first seen for a process.
+function controls.match_info(info)
+	local identity = process_identities[build_process_identity_key(info)]
+	if identity and identity.title then return {exe = info.exe, title = identity.title, pid = info.pid} end
+	return info
+end
+function controls.find_editor_rule(key)
+	for _, rule in ipairs(controls.overrides) do
+		if controls.rule_key(rule.exe, rule.title) == key then return rule end
+	end
+	return nil
+end
+local function editor_rule_line(key, rule)
+	local parts = {}
+	local folder = safe_folder_name(rule.folder or "")
+	if folder ~= "" then parts[#parts + 1] = "folder=" .. folder end
+	if (rule.replay_seconds or 0) > 0 then parts[#parts + 1] = "replay_seconds=" .. rule.replay_seconds end
+	if rule.fullscreen_only ~= nil then parts[#parts + 1] = "fullscreen_only=" .. tostring(rule.fullscreen_only) end
+	parts[#parts + 1] = "enabled=" .. tostring(rule.enabled ~= false)
+	return key .. "=" .. table.concat(parts, ";")
+end
+-- Where a rule must go so it wins over broader rules for the same executable
+-- (an empty title, or a title it contains) but not over more specific ones.
+-- The first matching editor rule applies.
+local function specific_rule_position(entries, exe, title)
+	for index, entry in ipairs(entries) do
+		local text = type(entry) == "string" and entry or entry.line
+		local left = text and text:match("^([^=]+)=")
+		if left then
+			local other_exe, other_title = parse_match_expression(left)
+			if other_exe == exe and (other_title == "" or title:find(other_title, 1, true)) then return index end
+		end
+	end
+	return #entries + 1
+end
+-- Applies {exe, title, rule, remove, specific} changes in one save. Existing
+-- rules keep their position unless specific is set; new title rules go first
+-- so they win over executable-wide rules (useful when different games share
+-- javaw.exe). A failed save leaves the stored rules unchanged.
+function controls.write_editor_rules(changes)
+	local settings = controls.settings
+	local previous = obs.obs_data_get_string(settings, "ui_game_overrides")
+	local changed, slots, entries = {}, {}, {}
+	for _, change in ipairs(changes) do changed[controls.rule_key(change.exe, change.title)] = true end
+	for line in (previous .. "\n"):gmatch("([^\n]*)\n") do
+		local existing = line:match("^([^=]+)=")
+		-- Normalize like the parser, so "game.exe | title" matches its key.
+		local key = existing and controls.rule_key(parse_match_expression(existing))
+		if key and changed[key] then
+			if not slots[key] then entries[#entries + 1] = {}; slots[key] = entries[#entries] end
+		elseif key then entries[#entries + 1] = line end
+	end
+	for _, change in ipairs(changes) do
+		local key = controls.rule_key(change.exe, change.title)
+		local line = (not change.remove) and editor_rule_line(key, change.rule) or nil
+		if slots[key] and not change.specific then slots[key].line = line
+		else
+			if slots[key] then slots[key].line = nil end
+			if line then
+				local at = change.title ~= "" and 1 or (#entries + 1)
+				if change.specific then at = specific_rule_position(entries, change.exe, change.title) end
+				table.insert(entries, at, line)
+			end
+		end
+	end
+	local lines = {}
+	for _, entry in ipairs(entries) do
+		if type(entry) == "string" then lines[#lines + 1] = entry
+		elseif entry.line then lines[#lines + 1] = entry.line end
+	end
+	local raw = table.concat(lines, "\n")
+	obs.obs_data_set_string(settings, "ui_game_overrides", raw)
+	if not user_store.disabled then
+		controls.notice = ""
+		if not user_store.save(settings) then
+			obs.obs_data_set_string(settings, "ui_game_overrides", previous)
+			controls.notice = user_store.error or (controls.notice ~= "" and controls.notice) or "Game settings could not be saved"
+			return false
+		end
+	end
+	controls.overrides = parse_game_overrides(raw)
+	configuration_revision = configuration_revision + 1
+	return true
+end
+
+function controls.select_saved_rule(settings, key)
+	controls.editor_loaded_key = key
+	obs.obs_data_set_string(settings, "editor_saved", key)
+end
+function controls.reset_editor(settings)
+	obs.obs_data_set_string(settings, "editor_exe", "")
+	obs.obs_data_set_string(settings, "editor_title", "")
+	obs.obs_data_set_string(settings, "editor_folder", "")
+	obs.obs_data_set_int(settings, "editor_seconds", 0)
+	obs.obs_data_set_bool(settings, "editor_fullscreen", fullscreen_only == true)
+	obs.obs_data_set_bool(settings, "editor_enabled", true)
+end
+function controls.load_rule(settings, key)
+	local rule = controls.find_editor_rule(key)
+	if not rule then return false end
+	obs.obs_data_set_string(settings, "editor_exe", rule.exe)
+	obs.obs_data_set_string(settings, "editor_title", rule.title or "")
+	obs.obs_data_set_string(settings, "editor_folder", rule.folder or "")
+	obs.obs_data_set_int(settings, "editor_seconds", rule.replay_seconds or 0)
+	local require_fullscreen = rule.fullscreen_only
+	if require_fullscreen == nil then require_fullscreen = fullscreen_only end
+	obs.obs_data_set_bool(settings, "editor_fullscreen", require_fullscreen)
+	obs.obs_data_set_bool(settings, "editor_enabled", rule.enabled ~= false)
+	return true
+end
+-- OBS also calls modified callbacks when the dialog opens or refreshes. Only a
+-- new selection loads a rule (script_load seeds the current one), so unapplied
+-- edits are not overwritten. Choosing "New rule" clears the editor.
+function controls.on_saved_selected(props, property, settings)
+	local key = obs.obs_data_get_string(settings, "editor_saved")
+	if key == controls.editor_loaded_key then return false end
+	local had_selection = controls.editor_loaded_key ~= nil
+	controls.editor_loaded_key = key
+	if key ~= "" then controls.load_rule(settings, key)
+	elseif had_selection then controls.reset_editor(settings) end
+	return true
+end
+function controls.fill_saved_rules(property)
+	obs.obs_property_list_clear(property)
+	obs.obs_property_list_add_string(property, "New rule (or click Use current game)", "")
+	for _, rule in ipairs(controls.overrides) do
+		local label = rule.exe .. (rule.title ~= "" and (' (title contains "' .. rule.title .. '")') or "")
+		if rule.enabled == false then label = label .. " - never captured"
+		elseif rule.folder then label = label .. " -> " .. rule.folder end
+		obs.obs_property_list_add_string(property, label, controls.rule_key(rule.exe, rule.title))
+	end
 end
 
 function controls.use_current()
 	if not controls.settings then return false end
 	local info = active_game_pid and controls.active_info or controls.last_detected
 	if not info then controls.notice = "Focus a game first, then return to Scripts"; return true end
-	local rule = find_game_override(info) or {}
+	local match = controls.match_info(info)
+	local rule = find_game_override(match) or {}
+	local title = rule.title
+	if title == nil then
+		title = ""
+		if info.exe == "javaw.exe" or info.exe == "java.exe" then
+			-- Suggest the title rules are matched against, up to the first
+			-- character a rule cannot store.
+			title = trim(((match.title or ""):match("^[^|=;\r\n]*")))
+		end
+	end
 	obs.obs_data_set_string(controls.settings, "editor_exe", info.exe)
-	obs.obs_data_set_string(controls.settings, "editor_title", rule.title or ((info.exe == "javaw.exe" or info.exe == "java.exe") and info.title or ""))
-	obs.obs_data_set_string(controls.settings, "editor_folder", resolve_game_name(info, rule))
-	obs.obs_data_set_int(controls.settings, "editor_seconds", rule.replay_seconds or replay_seconds or 120)
+	obs.obs_data_set_string(controls.settings, "editor_title", title)
+	-- Leave the folder blank unless a rule sets one, so Apply does not pin the
+	-- automatic name; the notice says where clips currently go.
+	obs.obs_data_set_string(controls.settings, "editor_folder", rule.folder or "")
+	obs.obs_data_set_int(controls.settings, "editor_seconds", rule.replay_seconds or 0)
 	local require_fullscreen = rule.fullscreen_only
 	if require_fullscreen == nil then require_fullscreen = fullscreen_only end
 	obs.obs_data_set_bool(controls.settings, "editor_fullscreen", require_fullscreen)
 	obs.obs_data_set_bool(controls.settings, "editor_enabled", rule.enabled ~= false)
+	local key = controls.rule_key(info.exe:lower(), trim(title):lower())
+	controls.select_saved_rule(controls.settings, controls.find_editor_rule(key) and key or "")
+	controls.notice = "Loaded " .. info.exe .. '. Its clips currently go to the folder "' .. resolve_game_name(match, rule) .. '".'
 	return true
 end
 
@@ -2316,81 +2500,284 @@ function controls.apply_editor(remove)
 	local title = trim(obs.obs_data_get_string(settings, "editor_title")):lower()
 	local folder = trim(obs.obs_data_get_string(settings, "editor_folder"))
 	local seconds = tonumber(obs.obs_data_get_int(settings, "editor_seconds")) or 0
-	if not exe:match("^[%w_ .%-]+%.exe$") or title:find("[\r\n|=;]") then
+	if not controls.valid_rule_exe(exe) or title:find("[\r\n|=;]") then
 		controls.notice = "Enter an executable name (game.exe) and a title without |, =, ; or newlines"; return true
 	end
-	if not remove and (folder == "" or folder:find("[\r\n;=]") or seconds < 1 or seconds > 86400) then
-		controls.notice = "Enter a folder name and a replay length from 1 to 86400 seconds"; return true
+	if not remove and (folder:find("[\r\n;=]") or seconds < 0 or seconds > 86400) then
+		controls.notice = "Use a folder name without ; or = and a replay length from 0 to 86400 seconds"; return true
 	end
-	local key = exe .. (title ~= "" and ("|" .. title) or "")
-	local lines = {}
-	for line in (obs.obs_data_get_string(settings, "ui_game_overrides") .. "\n"):gmatch("([^\n]*)\n") do
-		local existing = line:match("^([^=]+)=")
-		if existing and trim(existing):lower() ~= key then lines[#lines + 1] = line end
+	local key = controls.rule_key(exe, title)
+	if not controls.write_editor_rules({{exe = exe, title = title, remove = remove, rule = {folder = folder,
+		replay_seconds = seconds, fullscreen_only = obs.obs_data_get_bool(settings, "editor_fullscreen"),
+		enabled = obs.obs_data_get_bool(settings, "editor_enabled")}}}) then return true end
+	controls.select_saved_rule(settings, remove and "" or key)
+	local note = ""
+	if not remove and title == "" and obs.obs_data_get_bool(settings, "editor_enabled") then
+		local off = {}
+		for _, rule in ipairs(controls.overrides) do
+			if rule.exe == exe and rule.title ~= "" and rule.enabled == false then off[#off + 1] = '"' .. rule.title .. '"' end
+		end
+		if #off > 0 then note = ". Its title rules " .. table.concat(off, ", ") .. " are still turned off" end
 	end
-	if not remove then
-		-- Put specific rules before executable-wide rules. A title match is
-		-- especially useful when different games share javaw.exe.
-		local line = key .. "=folder=" .. safe_folder_name(folder) .. ";replay_seconds=" .. seconds
-			.. ";fullscreen_only=" .. tostring(obs.obs_data_get_bool(settings, "editor_fullscreen"))
-			.. ";enabled=" .. tostring(obs.obs_data_get_bool(settings, "editor_enabled"))
-		table.insert(lines, title ~= "" and 1 or (#lines + 1), line)
-	end
-	local raw = table.concat(lines, "\n")
-	obs.obs_data_set_string(settings, "ui_game_overrides", raw)
-    if not user_store.disabled and not user_store.save(settings) then
-        controls.notice = user_store.error or "Game settings could not be saved"; return true
-    end
-	controls.overrides = parse_game_overrides(raw)
-	configuration_revision = configuration_revision + 1
-	controls.notice = remove and "Editor rule removed; advanced rules apply again" or ("Saved settings for " .. key)
+	controls.notice = remove and "Editor rule removed; advanced rules apply again" or ("Saved settings for " .. key .. note)
 	return true
 end
 
-function controls.add_properties(props)
-    controls.add_setup_properties(props)
-	obs.obs_properties_add_text(props, "automation_status", controls.status_text(), obs.OBS_TEXT_INFO)
-	obs.obs_properties_add_button(props, "refresh_status", "Refresh status", controls.refresh)
-    obs.obs_properties_add_text(props, "settings_location", "Preferences: " .. (user_store.path or "initializing"), obs.OBS_TEXT_INFO)
-    obs.obs_properties_add_path(props, "settings_transfer_path", "Settings import/export file", obs.OBS_PATH_FILE_SAVE, "JSON (*.json)", nil)
-    obs.obs_properties_add_button(props, "export_settings", "Export settings", function(p) user_store.transfer(false); return controls.refresh(p) end)
-    obs.obs_properties_add_button(props, "import_settings", "Import settings (backs up current file)", function(p) user_store.transfer(true); return controls.refresh(p) end)
-    obs.obs_properties_add_int(props, "default_replay_seconds", "Replay length (seconds; 0 uses OBS profile)", 0, 86400, 1)
-    obs.obs_properties_add_text(props, "game_overrides", "Advanced per-game rules", obs.OBS_TEXT_MULTILINE)
-	for _, action in ipairs({{"pause", "Pause automation", controls.pause}, {"resume", "Resume / clear session ignores", controls.resume},
-		{"ignore", "Ignore current game for this session", controls.ignore}, {"save", "Save replay now", controls.save_replay},
-		{"open", "Open last saved clip", controls.open_last}}) do
+-- The app "Never capture" would exclude. Java runs many unrelated programs, so
+-- like Use current game it is scoped to the window title.
+function controls.never_capture_target()
+	local info = active_game_pid and controls.active_info or controls.last_detected
+	if not info then return nil end
+	-- An app whose rules already exclude it is not a target; a later poll may
+	-- store it again while it stays in front.
+	local rule = find_game_override(controls.match_info(info))
+	if rule and rule.enabled == false then return nil end
+	local exe = info.exe:lower()
+	local title = ""
+	if exe == "javaw.exe" or exe == "java.exe" then title = trim((controls.match_info(info).title or ""):lower()) end
+	return info, exe, title
+end
+local function describe_target(exe, title)
+	if title == "" then return exe end
+	local shown = truncate_utf8_bytes(title, 40)
+	return exe .. ' titled "' .. shown .. (shown ~= title and '..."' or '"')
+end
+function controls.never_capture_key()
+	local info, exe, title = controls.never_capture_target()
+	return info and controls.rule_key(exe, title) or false
+end
+function controls.never_capture_label()
+	local info, exe, title = controls.never_capture_target()
+	if not info then return "Never capture current app (none detected yet)" end
+	return "Never capture " .. describe_target(exe, title)
+end
+-- A permanent opt-out for an app that triggered automation by mistake, saved
+-- as editor rules so it outranks default exclusions and can be undone in the
+-- per-game editor. An app-wide opt-out also turns off that app's
+-- title-specific editor rules, which would otherwise still allow it.
+function controls.never_capture()
+	if not controls.settings then return false end
+	local info, exe, title = controls.never_capture_target()
+	local key = info and controls.rule_key(exe, title) or false
+	-- The detected app may have changed since the panel was drawn. Never act
+	-- on an app other than the one the button names; the refresh relabels it.
+	if controls.never_capture_shown ~= nil and controls.never_capture_shown ~= key then
+		controls.notice = info and ("The detected app is now " .. describe_target(exe, title) .. ". Check the button, then click it again.")
+			or "No app is detected now"
+		return true
+	end
+	if not info then controls.notice = "No game detected yet"; return true end
+	if (exe == "javaw.exe" or exe == "java.exe") and title == "" then
+		controls.notice = "This Java window has no title to tell it apart from other Java apps. Use Ignore current game for this session instead."
+		return true
+	end
+	if not controls.valid_rule_exe(exe) or title:find("[|=;\r\n]") then
+		controls.notice = "This app's name or window title contains characters a rule cannot store. Use Ignore current game for this session instead."
+		return true
+	end
+	if title ~= "" then
+		-- The exclusion goes before the first broader rule for this executable.
+		-- A more specific allow rule listed after that broader rule could not
+		-- stay ahead of it, so leave the rules to the user instead.
+		local broader_seen = false
+		for _, rule in ipairs(controls.overrides) do
+			if rule.exe == exe and rule.title ~= title then
+				if rule.title == "" or title:find(rule.title, 1, true) then broader_seen = true
+				elseif broader_seen and rule.enabled ~= false and rule.title:find(title, 1, true) then
+					controls.notice = 'Excluding this window would override your rule for "' .. rule.title
+						.. '". Adjust the rules under Per-game settings instead.'
+					return true
+				end
+			end
+		end
+	end
+	local existing = controls.find_editor_rule(key) or {}
+	local changes = {{exe = exe, title = title, specific = true, rule = {folder = existing.folder,
+		replay_seconds = existing.replay_seconds, fullscreen_only = existing.fullscreen_only, enabled = false}}}
+	local turned_off = {}
+	if title == "" then
+		for _, rule in ipairs(controls.overrides) do
+			if rule.exe == exe and rule.title ~= "" and rule.enabled ~= false then
+				changes[#changes + 1] = {exe = exe, title = rule.title, rule = {folder = rule.folder,
+					replay_seconds = rule.replay_seconds, fullscreen_only = rule.fullscreen_only, enabled = false}}
+				turned_off[#turned_off + 1] = '"' .. rule.title .. '"'
+			end
+		end
+	end
+	if not controls.write_editor_rules(changes) then return true end
+	controls.select_saved_rule(controls.settings, "")
+	local rule = find_game_override(controls.match_info(info))
+	if rule and rule.enabled ~= false then
+		controls.notice = "Saved, but another rule still allows this window. Check Per-game settings."
+		return true
+	end
+	local process_key = build_process_identity_key(info)
+	if active_game_pid and active_process_key == process_key then deactivate_active_game() end
+	if controls.last_detected and build_process_identity_key(controls.last_detected) == process_key then
+		controls.last_detected = nil
+	end
+	controls.message = "Excluded: " .. exe
+	controls.notice = "Never capturing " .. describe_target(exe, title)
+		.. ". To undo, select it under Per-game settings, tick Allow this game, and click Apply."
+		.. (#turned_off > 0 and (" This also turned off its title rules " .. table.concat(turned_off, ", ")
+			.. "; re-allow each one the same way to restore it.") or "")
+	return true
+end
+
+local function add_group(props, name, title)
+	local content = obs.obs_properties_create()
+	obs.obs_properties_add_group(props, name, title, obs.OBS_GROUP_NORMAL, content)
+	return content
+end
+local function add_buttons(props, actions)
+	for _, action in ipairs(actions) do
 		local fn = action[3]
 		obs.obs_properties_add_button(props, action[1], action[2], function(p) fn(); return controls.refresh(p) end)
 	end
-	obs.obs_properties_add_bool(props, "save_sound", "Play a sound after a confirmed replay save")
-	obs.obs_properties_add_int(props, "low_space_gib", "Warn below free space (GiB; 0 disables warning)", 0, 10000, 1)
-	obs.obs_properties_add_path(props, "fallback_root", "Optional fallback replay folder (blank disables)", obs.OBS_PATH_DIRECTORY, "", nil)
-	obs.obs_properties_add_text(props, "editor_help", "Per-game editor (takes priority over matching sidecar values). Focus a game, return here, then choose Use current game. Changes take effect only with Apply.", obs.OBS_TEXT_INFO)
-	obs.obs_properties_add_button(props, "use_current", "Use current game", controls.use_current)
-	obs.obs_properties_add_text(props, "editor_exe", "Executable", obs.OBS_TEXT_DEFAULT)
-	obs.obs_properties_add_text(props, "editor_title", "Optional title contains (for shared executables)", obs.OBS_TEXT_DEFAULT)
-	obs.obs_properties_add_text(props, "editor_folder", "Game folder name", obs.OBS_TEXT_DEFAULT)
-	obs.obs_properties_add_int(props, "editor_seconds", "Replay length (seconds)", 1, 86400, 1)
-	obs.obs_properties_add_bool(props, "editor_fullscreen", "Require fullscreen for this game")
-	obs.obs_properties_add_bool(props, "editor_enabled", "Allow this game (overrides exclusions)")
-	obs.obs_properties_add_button(props, "apply_game", "Apply game settings", function(p) controls.apply_editor(false); return controls.refresh(p) end)
-	obs.obs_properties_add_button(props, "remove_game", "Remove this editor rule", function(p) controls.apply_editor(true); return controls.refresh(p) end)
+end
+local function describe(property, text)
+	if property then obs.obs_property_set_long_description(property, text) end
+	return property
+end
+function controls.add_source_list(props, key, label, source_id)
+	local list = obs.obs_properties_add_list(props, key, label, obs.OBS_COMBO_TYPE_EDITABLE, obs.OBS_COMBO_FORMAT_STRING)
+	local sources = obs.obs_enum_sources()
+	if sources ~= nil then
+		for _, source in ipairs(sources) do
+			if (obs.obs_source_get_unversioned_id(source) or "") == source_id then
+				local name = obs.obs_source_get_name(source)
+				obs.obs_property_list_add_string(list, name, name)
+			end
+		end
+		obs.source_list_release(sources)
+	end
+	return list
+end
+function controls.toggle_advanced(props, property, settings)
+	local group = obs.obs_properties_get(props, "group_advanced")
+	if group then obs.obs_property_set_visible(group, obs.obs_data_get_bool(settings, "show_advanced")) end
+	return true
+end
+
+-- Layout: what users need first (setup, status, basics) at the top; tuning and
+-- free-form rules behind "Show advanced settings".
+function controls.add_properties(props)
+	controls.add_setup_properties(add_group(props, "group_setup", "Setup"))
+
+	local status = add_group(props, "group_status", "Status")
+	obs.obs_properties_add_text(status, "automation_status", controls.status_text(), obs.OBS_TEXT_INFO)
+	add_buttons(status, {
+		{"refresh_status", "Refresh status", function() end},
+		{"save", "Save replay now", controls.save_replay},
+		{"open", "Open last saved clip", controls.open_last},
+		{"pause", "Pause automation", controls.pause},
+		{"resume", "Resume / clear session ignores", controls.resume},
+		{"ignore", "Ignore current game for this session", controls.ignore},
+		{"never_capture", controls.never_capture_label(), controls.never_capture},
+	})
+	controls.update_status_controls(status)
+
+	local basics = add_group(props, "group_basics", "Basics")
+	-- The checklist follows these as they change; OBS runs script_update later.
+	obs.obs_property_set_modified_callback(obs.obs_properties_add_path(basics, "output_root", "Clip folder",
+		obs.OBS_PATH_DIRECTORY, "", default_output_root), controls.on_basics_changed)
+	obs.obs_property_set_modified_callback(controls.add_source_list(basics, "game_capture_source", "Game Capture source",
+		"game_capture"), controls.on_basics_changed)
+	obs.obs_property_set_modified_callback(controls.add_source_list(basics, "game_audio_source",
+		"Application Audio Capture source", "wasapi_process_output_capture"), controls.on_basics_changed)
+	obs.obs_properties_add_int(basics, "default_replay_seconds", "Replay length (seconds; 0 uses the OBS profile)", 0, 86400, 1)
+	describe(obs.obs_properties_add_bool(basics, "fullscreen_only", "Only activate for fullscreen games"),
+		"Borderless fullscreen counts. Turn this off, or add a per-game rule, for games you play in a window.")
+	obs.obs_properties_add_bool(basics, "save_sound", "Play a sound when a replay is saved")
+
+	local games = add_group(props, "group_games", "Per-game settings")
+	obs.obs_properties_add_text(games, "editor_help", "Pick a saved rule, or focus a game and click Use current game. Changes take effect when you click Apply.", obs.OBS_TEXT_INFO)
+	local saved = obs.obs_properties_add_list(games, "editor_saved", "Saved game rules", obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_STRING)
+	controls.fill_saved_rules(saved)
+	obs.obs_property_set_modified_callback(saved, controls.on_saved_selected)
+	obs.obs_properties_add_button(games, "use_current", "Use current game", function(p) controls.use_current(); return controls.refresh(p) end)
+	obs.obs_properties_add_text(games, "editor_exe", "Executable", obs.OBS_TEXT_DEFAULT)
+	describe(obs.obs_properties_add_text(games, "editor_title", "Window title contains (optional)", obs.OBS_TEXT_DEFAULT),
+		"Use this to tell apart games that share an executable, such as javaw.exe.")
+	describe(obs.obs_properties_add_text(games, "editor_folder", "Folder name (blank uses the default)", obs.OBS_TEXT_DEFAULT),
+		"Blank uses the folder from a matching advanced rule, otherwise a name taken from the game.")
+	describe(obs.obs_properties_add_int(games, "editor_seconds", "Replay length (seconds; 0 uses the default)", 0, 86400, 1),
+		"0 uses the length from a matching advanced rule, otherwise your default replay length.")
+	obs.obs_properties_add_bool(games, "editor_fullscreen", "Require fullscreen for this game")
+	obs.obs_properties_add_bool(games, "editor_enabled", "Allow this game (overrides ignored apps)")
+	add_buttons(games, {
+		{"apply_game", "Apply game settings", function() controls.apply_editor(false) end},
+		{"remove_game", "Remove this rule", function() controls.apply_editor(true) end},
+	})
+
+	local show = obs.obs_properties_add_bool(props, "show_advanced", "Show advanced settings")
+	obs.obs_property_set_modified_callback(show, controls.toggle_advanced)
+	local advanced_group_props = obs.obs_properties_create()
+	local advanced_group = obs.obs_properties_add_group(props, "group_advanced", "Advanced", obs.OBS_GROUP_NORMAL, advanced_group_props)
+	local advanced = advanced_group_props
+	describe(obs.obs_properties_add_int(advanced, "fullscreen_min_coverage_percent", "Fullscreen monitor coverage (%)", 1, 100, 1),
+		"How much of the monitor a window must cover to count as fullscreen. Lower to 95 if a borderless game barely misses.")
+	describe(obs.obs_properties_add_int(advanced, "minimum_window_area_percent", "Minimum window size (% of monitor)", 0, 100, 1),
+		"Windows smaller than this are never treated as games, even with fullscreen-only turned off.")
+	describe(obs.obs_properties_add_int(advanced, "stable_poll_count", "Checks before switching games", 1, 10, 1),
+		"A new window must stay in front for this many checks before capture moves to it.")
+	obs.obs_properties_add_int(advanced, "poll_interval_ms", "Check interval (ms)", 500, 10000, 100)
+	local priority = describe(obs.obs_properties_add_list(advanced, "match_priority", "Window match priority", obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_INT),
+		"How Game Capture finds the game again when its window title changes.")
+	-- Values are OBS's enum window_priority: 0 class, 1 title, 2 executable.
+	obs.obs_property_list_add_int(priority, "Match title, otherwise find window of same executable", 2)
+	obs.obs_property_list_add_int(priority, "Match title, otherwise find window of same type", 0)
+	obs.obs_property_list_add_int(priority, "Window title must match", 1)
+	obs.obs_properties_add_bool(advanced, "start_replay_buffer", "Start the buffer for a detected game")
+	obs.obs_properties_add_bool(advanced, "restart_replay_buffer_on_game_change", "Restart the buffer when the game changes")
+	obs.obs_properties_add_bool(advanced, "stop_replay_buffer_when_game_exits", "Stop the buffer when the game exits")
+	obs.obs_properties_add_int(advanced, "game_exit_stop_delay_seconds", "Stop delay (seconds)", 0, 3600, 1)
+	obs.obs_properties_add_int(advanced, "low_space_gib", "Low-space warning (GiB; 0 = off)", 0, 10000, 1)
+	describe(obs.obs_properties_add_path(advanced, "fallback_root", "Fallback clip folder (optional)", obs.OBS_PATH_DIRECTORY, "", nil),
+		"Used only while the clip folder is unavailable, for example when its drive is disconnected. The folder must already exist.")
+	-- Short labels keep the label column narrow so checkboxes and lists in
+	-- this group are not cut off; formats are in the tooltips.
+	describe(obs.obs_properties_add_text(advanced, "game_rules", "Game folder names", obs.OBS_TEXT_MULTILINE),
+		"One rule per line: game.exe|optional title=Folder Name. The per-game editor above is easier for most changes.")
+	describe(obs.obs_properties_add_text(advanced, "game_overrides", "Advanced per-game rules", obs.OBS_TEXT_MULTILINE),
+		"One rule per line: game.exe=key=value;key=value. For options the editor does not show, such as anti_cheat_hook=true or root_folder=D:\\Clips. Editor rules take priority.")
+	describe(obs.obs_properties_add_text(advanced, "excluded_exes", "Ignored apps", obs.OBS_TEXT_MULTILINE),
+		"One executable per line. These apps never trigger automation. Copy the exact name from the OBS log, for example mpc-hc64.exe.")
+	obs.obs_property_set_visible(advanced_group, controls.settings ~= nil and obs.obs_data_get_bool(controls.settings, "show_advanced"))
+
+	controls.add_maintenance_properties(add_group(props, "group_maintenance", "Settings and diagnostics"))
 end
 -- END 80-controls.lua
 
 -- BEGIN 85-setup-diagnostics.lua
 -- User-triggered setup actions and a local, continuously refreshed status page.
 -- No server, network listener, desktop capture, or retained property pointers.
-function controls.health()
-    local result = {capture=false, audio=false, capture_in_scene=false, audio_in_scene=false,
-        destination=directory_exists(output_root), save_hotkey=false}
+-- What the checklist checks. While the Scripts dialog is being edited, OBS
+-- calls modified callbacks immediately but script_update only after a delay,
+-- so the checklist reads pending values from the dialog's settings. Without
+-- a ready preferences store the legacy sidecar overrides those values, so the
+-- live settings are used instead.
+function controls.setup_targets(settings)
+    if not settings or (not user_store.ready and not user_store.disabled) then
+        return {root = output_root, root_valid = true, capture = game_capture_source, audio = game_audio_source}
+    end
+    local root = clean_root_path(obs.obs_data_get_string(settings, "output_root"))
+    return {root = root, root_valid = root ~= "" and is_absolute_windows_path(root),
+        capture = trim(obs.obs_data_get_string(settings, "game_capture_source")),
+        audio = trim(obs.obs_data_get_string(settings, "game_audio_source"))}
+end
+function controls.health(targets)
+    targets = targets or controls.setup_targets()
+    local result = {capture=false, audio=false, capture_exists=false, audio_exists=false,
+        capture_in_scene=false, audio_in_scene=false, save_hotkey=false,
+        destination=targets.root_valid ~= false and directory_exists(targets.root)}
     local scene_source = obs.obs_frontend_get_current_scene()
     local scene = scene_source and obs.obs_scene_from_source(scene_source) or nil
-    for _, entry in ipairs({{"capture",game_capture_source,"game_capture"}, {"audio",game_audio_source,"wasapi_process_output_capture"}}) do
-        local source = obs.obs_get_source_by_name(entry[2])
+    for _, entry in ipairs({{"capture",targets.capture,"game_capture"}, {"audio",targets.audio,"wasapi_process_output_capture"}}) do
+        local source = entry[2] ~= "" and obs.obs_get_source_by_name(entry[2]) or nil
         if source then
-            result[entry[1]] = not obs.obs_source_removed(source) and obs.obs_source_get_unversioned_id(source) == entry[3]
+            result[entry[1] .. "_exists"] = not obs.obs_source_removed(source)
+            result[entry[1]] = result[entry[1] .. "_exists"] and obs.obs_source_get_unversioned_id(source) == entry[3]
             result[entry[1] .. "_in_scene"] = scene ~= nil and obs.obs_scene_find_source_recursive(scene, entry[2]) ~= nil
             obs.obs_source_release(source)
         end
@@ -2405,38 +2792,166 @@ function controls.health()
     local section = profile and (obs.config_get_string(profile,"Output","Mode") == "Advanced" and "AdvOut" or "SimpleOutput") or nil
     result.buffer_enabled = section ~= nil and obs.config_get_bool(profile, section, "RecRB")
     result.profile_seconds = section and obs.config_get_int(profile, section, "RecRBTime") or 0
+    -- OBS creates the replay output only when outputs are reset (startup or
+    -- Settings > Apply), so the profile flag alone does not mean it is usable.
+    local output = obs.obs_frontend_get_replay_buffer_output()
+    result.buffer_output = output ~= nil
+    if output then obs.obs_output_release(output) end
     return result
 end
-function controls.setup_text()
-    local health = controls.health()
-    local function status(ready) return ready and "OK" or "Needs setup" end
-    return "First-run checks\nGame Capture: " .. status(health.capture and health.capture_in_scene)
-        .. "\nApplication audio: " .. status(health.audio and health.audio_in_scene)
-        .. "\nReplay folder exists: " .. status(health.destination)
-        .. "\nReplay buffer enabled in OBS: " .. tostring(health.buffer_enabled)
-        .. "\nOBS profile replay length: " .. health.profile_seconds .. " seconds"
-        .. "\nSave replay hotkey: " .. (health.save_hotkey and "Assigned" or "Choose one in OBS Settings > Hotkeys")
-        .. "\n" .. (controls.write_probe == true and "Replay folder write check passed"
-            or (controls.write_probe == false and "Replay folder write check failed" or "Use Check setup to test writing"))
+
+-- Each required check has an id, a state, and the action that fixes it, so
+-- the panel can show only the buttons that are useful right now.
+function controls.setup_checks(health, targets)
+    targets = targets or controls.setup_targets()
+    health = health or controls.health(targets)
+    local checks = {}
+    local function add(id, state, text, action)
+        checks[#checks + 1] = {id = id, state = state, ok = state == "ok", text = text, action = action}
+    end
+    for _, entry in ipairs({{"capture", targets.capture, "Game Capture"}, {"audio", targets.audio, "Application Audio Capture"}}) do
+        local key, name, kind = entry[1], entry[2], entry[3]
+        if name == "" then
+            add(key, "empty", "Enter the name of your " .. kind .. " source under Basics.")
+        elseif health[key] and health[key .. "_in_scene"] then
+            add(key, "ok", kind .. ' source "' .. name .. '" is in the current scene')
+        elseif health[key .. "_exists"] and not health[key] then
+            add(key, "type", '"' .. name .. '" is not ' .. (kind:match("^[AEIOU]") and "an " or "a ") .. kind .. " source. Pick a different source under Basics.")
+        elseif health[key] then
+            add(key, "scene", kind .. ' source "' .. name .. '" is not in the current scene. Click "Add missing capture sources".', "create_sources")
+        else
+            add(key, "missing", "There is no " .. kind .. ' source named "' .. name .. '". Click "Add missing capture sources".', "create_sources")
+        end
+    end
+    if targets.root_valid == false then
+        add("folder", "invalid", "Choose a full clip folder path, starting with a drive letter, under Basics.")
+    elseif not health.destination then
+        add("folder", "missing", 'The clip folder does not exist yet. Click "Create the clip folder".', "prepare_folder")
+    elseif controls.write_probe == false and controls.write_probe_root == targets.root then
+        add("folder", "unwritable", "Cannot write to the clip folder. Check its permissions or choose another folder under Basics.")
+    else
+        add("folder", "ok", "Clip folder is ready")
+    end
+    if not health.buffer_enabled then
+        add("buffer", "off", 'Replay buffer is off in this OBS profile. Click "Turn on the replay buffer".', "enable_buffer")
+    elseif not health.buffer_output then
+        add("buffer", "pending", "Replay buffer is turned on but OBS has not created it yet. Restart OBS. If it stays unavailable, "
+            .. "your recording format (Lossless or Custom Output (FFmpeg)) does not support a replay buffer.")
+    else
+        add("buffer", "ok", "Replay buffer is enabled")
+    end
+    -- A preferences error stops automation (see poll_foreground_game).
+    if user_store.error then add("settings", "error", "Automation is stopped: " .. user_store.error) end
+    local complete = true
+    for _, check in ipairs(checks) do complete = complete and check.ok end
+    return checks, complete, health
+end
+-- The checklist text, a summary of every check's state (which also decides
+-- the visible buttons), and the set of fix buttons to show.
+function controls.setup_view(settings)
+    local checks, complete, health = controls.setup_checks(nil, controls.setup_targets(settings))
+    local states, needed = {}, {}
+    for _, check in ipairs(checks) do
+        states[#states + 1] = check.id .. "=" .. check.state
+        if not check.ok and check.action then needed[check.action] = true end
+    end
+    local text = "✓ Setup complete. Automation is ready for your next game."
+    if not complete then
+        local lines = {"Finish these steps before automation can save clips:"}
+        for _, check in ipairs(checks) do lines[#lines + 1] = (check.ok and "✓ " or "✗ ") .. check.text end
+        if not health.save_hotkey then
+            lines[#lines + 1] = 'Tip: assign a key to "Save replay with confirmation" in OBS Settings > Hotkeys.'
+        end
+        text = table.concat(lines, "\n")
+    end
+    return text, table.concat(states, ";"), needed
+end
+function controls.setup_text(settings)
+    return (controls.setup_view(settings))
+end
+controls.setup_actions = {"prepare_folder", "create_sources", "enable_buffer"}
+function controls.update_setup_visibility(props, needed)
+    for _, name in ipairs(controls.setup_actions) do
+        local property = obs.obs_properties_get(props, name)
+        if property then obs.obs_property_set_visible(property, needed[name] == true) end
+    end
+end
+-- Updates the checklist and returns true only when a check's state changed.
+-- Rebuilding the dialog moves the text cursor, so typing a source name does
+-- not redraw on every keystroke; the new text shows on the next refresh.
+function controls.render_setup(props, settings)
+    local setup = obs.obs_properties_get(props, "setup_status")
+    if not setup then return false end
+    local text, states, needed = controls.setup_view(settings)
+    obs.obs_property_set_description(setup, text)
+    if states == controls.rendered_setup_states then return false end
+    controls.rendered_setup_states = states
+    controls.update_setup_visibility(props, needed)
+    return true
+end
+function controls.on_basics_changed(props, property, settings)
+    return controls.render_setup(props, settings)
 end
 function controls.check_setup()
-    controls.write_probe = false
-    if directory_exists(output_root) then
-        local path = output_root .. "\\.obs-replay-write-check-" .. tostring(math.floor(now_seconds()*1000))
+    local targets = controls.setup_targets(controls.settings)
+    controls.write_probe, controls.write_probe_root = false, targets.root
+    if targets.root_valid ~= false and directory_exists(targets.root) then
+        local path = targets.root .. "\\.obs-replay-write-check-" .. tostring(math.floor(now_seconds()*1000))
         controls.write_probe = user_store.write_text(path, "OBS replay write check")
         if controls.write_probe then kernel32.DeleteFileW(utf8_to_wide(path)) end
     end
-    controls.notice = controls.setup_text()
+    local checks, complete = controls.setup_checks(nil, targets)
+    local remaining = 0
+    for _, check in ipairs(checks) do if not check.ok then remaining = remaining + 1 end end
+    controls.notice = complete and "Setup check passed; a test file was written to the clip folder"
+        or ("Setup needs attention: " .. remaining .. (remaining == 1 and " item" or " items") .. " in the checklist above")
 end
 function controls.prepare_folder()
-    if not is_absolute_windows_path(output_root) then controls.notice = "Choose an absolute replay folder first"; return end
-    if not user_store.mkdir(output_root) then controls.notice = "Could not create the selected replay folder"; return end
+    -- Act on the folder the checklist shows, which may not be applied yet.
+    local root = controls.setup_targets(controls.settings).root
+    if not is_absolute_windows_path(root) then controls.notice = "Choose a full clip folder path under Basics first"; return end
+    if not user_store.mkdir(root) then controls.notice = "Could not create the clip folder: " .. root; return end
     controls.check_setup()
+end
+function controls.enable_replay_buffer()
+    local profile = obs.obs_frontend_get_profile_config()
+    if not profile then controls.notice = "Cannot access the current OBS profile"; return end
+    local section = obs.config_get_string(profile, "Output", "Mode") == "Advanced" and "AdvOut" or "SimpleOutput"
+    local previous = obs.config_get_bool(profile, section, "RecRB")
+    obs.config_set_bool(profile, section, "RecRB", true)
+    -- Write through a temporary file and keep a backup, so an interrupted
+    -- write cannot truncate the user's profile.
+    if obs.config_save_safe(profile, "tmp", "bak") ~= 0 then
+        -- Keep the panel truthful: a failed save leaves the setting off and the
+        -- button available.
+        obs.config_set_bool(profile, section, "RecRB", previous)
+        controls.notice = "Could not save the OBS profile. Turn on the replay buffer in Settings > Output instead."
+        obs.script_log(obs.LOG_WARNING, controls.notice)
+        return
+    end
+    -- This is a lasting user choice. Drop any temporary startup change to the
+    -- same key so restoring startup settings cannot turn it back off.
+    local kept = {}
+    for _, change in ipairs(profile_changes) do
+        if not (change.section == section and change.key == "RecRB") then kept[#kept + 1] = change end
+    end
+    profile_changes = kept
+    controls.notice = "Replay buffer turned on in profile \"" .. tostring(obs.obs_frontend_get_current_profile())
+        .. "\". Restart OBS to finish enabling it."
+    obs.script_log(obs.LOG_INFO, controls.notice)
 end
 function controls.create_sources()
     if obs.obs_frontend_recording_active() or obs.obs_frontend_streaming_active() then
         controls.notice = "Finish recording or streaming before adding sources"; return
     end
+    local targets = controls.setup_targets(controls.settings)
+    if targets.capture == "" or targets.audio == "" then
+        controls.notice = "Enter both capture source names under Basics first"; return
+    end
+    if targets.capture == targets.audio then
+        controls.notice = "Use different names for the Game Capture and Application Audio Capture sources"; return
+    end
+    local wanted = {{targets.capture, "game_capture"}, {targets.audio, "wasapi_process_output_capture"}}
     local scene_source = obs.obs_frontend_get_current_scene()
     local scene = scene_source and obs.obs_scene_from_source(scene_source) or nil
     if not scene then
@@ -2445,16 +2960,16 @@ function controls.create_sources()
     end
     -- Validate both names before adding either source. Never replace a source
     -- belonging to the user or silently rename their scene content.
-    for _, entry in ipairs({{game_capture_source,"game_capture"}, {game_audio_source,"wasapi_process_output_capture"}}) do
+    for _, entry in ipairs(wanted) do
         local source = obs.obs_get_source_by_name(entry[1])
         if source then
             local valid = obs.obs_source_get_unversioned_id(source) == entry[2] and not obs.obs_source_removed(source)
             obs.obs_source_release(source)
-            if not valid then obs.obs_source_release(scene_source); controls.notice = "A selected source name is already used by another source type"; return end
+            if not valid then obs.obs_source_release(scene_source); controls.notice = '"' .. entry[1] .. '" is already used by a different kind of source; pick another name under Basics'; return end
         end
     end
     local complete = true
-    for _, entry in ipairs({{game_capture_source,"game_capture"}, {game_audio_source,"wasapi_process_output_capture"}}) do
+    for _, entry in ipairs(wanted) do
         local source = obs.obs_get_source_by_name(entry[1])
         if not source then
             local settings = obs.obs_data_create()
@@ -2504,7 +3019,7 @@ function controls.export_diagnostics()
     local health = controls.health()
     local report = obs.obs_data_create()
     obs.obs_data_set_int(report, "schemaVersion", 1)
-    obs.obs_data_set_string(report, "scriptVersion", "0.8.0")
+    obs.obs_data_set_string(report, "scriptVersion", "0.9.0")
     obs.obs_data_set_string(report, "obsVersion", obs.obs_get_version_string())
     obs.obs_data_set_string(report, "platform", "windows-x64")
     obs.obs_data_set_bool(report, "settingsLoaded", user_store.ready)
@@ -2517,6 +3032,8 @@ function controls.export_diagnostics()
     obs.obs_data_set_bool(report, "clipConfirmed", controls.last_saved ~= "")
     obs.obs_data_set_bool(report, "lowSpaceWarning", controls.storage_warning ~= nil)
     obs.obs_data_set_bool(report, "fallbackActive", controls.fallback_warning ~= nil)
+    local _, complete = controls.setup_checks(health)
+    obs.obs_data_set_bool(report, "setupComplete", complete)
     for key,value in pairs(health) do
         if type(value) == "boolean" then obs.obs_data_set_bool(report, key, value)
         else obs.obs_data_set_int(report, key, value) end
@@ -2529,13 +3046,27 @@ function controls.export_diagnostics()
     controls.notice = ok and ("Diagnostic report saved: " .. path .. " (no personal paths or game names inside)") or "Could not save diagnostic report"
 end
 function controls.add_setup_properties(props)
-    obs.obs_properties_add_text(props, "setup_status", controls.setup_text(), obs.OBS_TEXT_INFO)
+    obs.obs_properties_add_text(props, "setup_status", controls.setup_text(controls.settings), obs.OBS_TEXT_INFO)
     for _, action in ipairs({
-        {"check_setup","Check setup and folder writing",controls.check_setup},
-        {"prepare_folder","Create the selected replay folder",controls.prepare_folder},
-        {"create_sources","Add missing capture sources to current scene",controls.create_sources},
-        {"live_status","Open live status",controls.open_status},
-        {"diagnostics","Export diagnostic report",controls.export_diagnostics},
+        {"create_sources","Add missing capture sources to the current scene",controls.create_sources},
+        {"prepare_folder","Create the clip folder",controls.prepare_folder},
+        {"enable_buffer","Turn on the replay buffer in this OBS profile",controls.enable_replay_buffer},
+        {"check_setup","Check setup again (includes a folder write test)",controls.check_setup},
+    }) do
+        local fn = action[3]
+        obs.obs_properties_add_button(props, action[1], action[2], function(p) fn(); return controls.refresh(p) end)
+    end
+    controls.rendered_setup_states = nil
+    controls.render_setup(props, controls.settings)
+end
+function controls.add_maintenance_properties(props)
+    obs.obs_properties_add_text(props, "settings_location", "Preferences file: " .. (user_store.path or "initializing"), obs.OBS_TEXT_INFO)
+    obs.obs_properties_add_path(props, "settings_transfer_path", "Import/export file", obs.OBS_PATH_FILE_SAVE, "JSON (*.json)", nil)
+    obs.obs_properties_add_button(props, "export_settings", "Export settings", function(p) user_store.transfer(false); return controls.refresh(p) end)
+    obs.obs_properties_add_button(props, "import_settings", "Import settings (backs up current file)", function(p) user_store.transfer(true); return controls.refresh(p) end)
+    for _, action in ipairs({
+        {"live_status","Open live status page",controls.open_status},
+        {"diagnostics","Export diagnostic report (no personal paths or game names)",controls.export_diagnostics},
     }) do
         local fn = action[3]
         obs.obs_properties_add_button(props, action[1], action[2], function(p) fn(); return controls.refresh(p) end)
@@ -2545,14 +3076,14 @@ end
 
 -- BEGIN 90-entrypoints.lua
 function script_description()
-	return "Automatically points the Game Capture and Application Audio Capture sources at the foreground game, routes each saved replay into a per-game folder, and manages the replay buffer. Empty folders are not created merely by detecting a fullscreen app."
+	return "Points Game Capture and Application Audio Capture at the game you are playing, starts the replay buffer, and saves each replay into a folder named after the game. Work through Setup below once; after that it runs on its own."
 end
 
 function script_defaults(settings)
     obs.obs_data_set_default_int(settings, "default_replay_seconds", 0)
     obs.obs_data_set_default_string(settings, "game_overrides", "")
 	obs.obs_data_set_default_int(settings, "low_space_gib", 5)
-	obs.obs_data_set_default_int(settings, "editor_seconds", 120)
+	obs.obs_data_set_default_int(settings, "editor_seconds", 0)
 	obs.obs_data_set_default_bool(settings, "editor_fullscreen", true)
 	obs.obs_data_set_default_bool(settings, "editor_enabled", true)
 	obs.obs_data_set_default_string(settings, "game_capture_source", default_game_capture_source)
@@ -2575,50 +3106,6 @@ end
 function script_properties()
 	local props = obs.obs_properties_create()
 	controls.add_properties(props)
-
-	local game_capture_prop = obs.obs_properties_add_list(
-		props,
-		"game_capture_source",
-		"Game Capture source",
-		obs.OBS_COMBO_TYPE_EDITABLE,
-		obs.OBS_COMBO_FORMAT_STRING
-	)
-	local game_audio_prop = obs.obs_properties_add_list(
-		props,
-		"game_audio_source",
-		"Application Audio Capture source",
-		obs.OBS_COMBO_TYPE_EDITABLE,
-		obs.OBS_COMBO_FORMAT_STRING
-	)
-
-	local sources = obs.obs_enum_sources()
-	if sources ~= nil then
-		for _, source in ipairs(sources) do
-			local source_id = obs.obs_source_get_unversioned_id(source) or ""
-			local name = obs.obs_source_get_name(source)
-			if source_id == "game_capture" then
-				obs.obs_property_list_add_string(game_capture_prop, name, name)
-			elseif source_id == "wasapi_process_output_capture" then
-				obs.obs_property_list_add_string(game_audio_prop, name, name)
-			end
-		end
-		obs.source_list_release(sources)
-	end
-
-	obs.obs_properties_add_path(props, "output_root", "Root clip folder", obs.OBS_PATH_DIRECTORY, "", default_output_root)
-	obs.obs_properties_add_int(props, "poll_interval_ms", "Poll interval (ms)", 500, 10000, 100)
-	obs.obs_properties_add_int(props, "minimum_window_area_percent", "Minimum foreground window size (%)", 0, 100, 1)
-	obs.obs_properties_add_bool(props, "fullscreen_only", "Only activate for fullscreen games")
-	obs.obs_properties_add_int(props, "fullscreen_min_coverage_percent", "Fullscreen monitor coverage (%)", 1, 100, 1)
-	obs.obs_properties_add_int(props, "stable_poll_count", "Stable polls before switching", 1, 10, 1)
-	obs.obs_properties_add_int(props, "match_priority", "OBS window match priority (0 title, 1 class, 2 exe)", 0, 2, 1)
-	obs.obs_properties_add_bool(props, "start_replay_buffer", "Start replay buffer when a game is detected")
-	obs.obs_properties_add_bool(props, "restart_replay_buffer_on_game_change", "Restart replay buffer when switching game folders")
-	obs.obs_properties_add_bool(props, "stop_replay_buffer_when_game_exits", "Stop replay buffer when tracked game exits")
-	obs.obs_properties_add_int(props, "game_exit_stop_delay_seconds", "Game-exit stop delay (seconds)", 0, 3600, 1)
-	obs.obs_properties_add_text(props, "game_rules", "Game folder overrides: exe.exe|optional title text=Folder Name", obs.OBS_TEXT_MULTILINE)
-	obs.obs_properties_add_text(props, "excluded_exes", "Ignored executable names", obs.OBS_TEXT_MULTILINE)
-
 	return props
 end
 
@@ -2700,6 +3187,9 @@ end
 
 function script_load(settings)
 	script_update(settings)
+	-- The saved-rule selection persists; start from it so opening the dialog
+	-- does not reload that rule over the editor's unapplied values.
+	controls.editor_loaded_key = obs.obs_data_get_string(settings, "editor_saved")
 	obs.obs_frontend_add_event_callback(on_frontend_event)
 	for _, action in ipairs({{"pause", "Pause replay automation", controls.pause}, {"resume", "Resume replay automation", controls.resume},
 		{"ignore", "Ignore current game for this session", controls.ignore}, {"save", "Save replay with confirmation", controls.save_replay},

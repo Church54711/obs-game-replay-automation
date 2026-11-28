@@ -292,6 +292,9 @@ function user_store.transfer(importing)
                 local data = obs.obs_data_get_array(controls.settings, "hotkey_" .. name)
                 obs.obs_hotkey_load(hotkey.id, data); obs.obs_data_array_release(data)
             end
+            -- Imported rules replace the editor's source; start the editor fresh.
+            controls.select_saved_rule(controls.settings, "")
+            controls.reset_editor(controls.settings)
             controls.notice = user_store.error or "Settings imported; previous file retained as a backup"
         else controls.notice = problem .. "; import did not change your settings" end
         if document then obs.obs_data_release(document) end

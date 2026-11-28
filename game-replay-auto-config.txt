@@ -12,8 +12,8 @@ fullscreen_only=true
 fullscreen_min_coverage_percent=98
 
 # OBS window match priority:
-# 0 = Window title must match
-# 1 = Match title, otherwise find window of same type
+# 0 = Match title, otherwise find window of same type
+# 1 = Window title must match
 # 2 = Match title, otherwise find window of same executable
 match_priority=2
 

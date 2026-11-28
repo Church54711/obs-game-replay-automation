@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.9.0 - 2026-11-28
+
+- Setup now loads the script in the current OBS scene collection on a fresh
+  install, so users no longer browse for the Lua file in Tools > Scripts. It
+  inserts only the script entry without rewriting the file, never adds a
+  second copy of the automation, leaves upgrades, other scene collections and
+  relocated collections alone, keeps a backup, and can be skipped
+  (`-SkipScriptRegistration`, or clear the task in Setup).
+- Reorganized Tools > Scripts into Setup, Status, Basics, Per-game settings,
+  Settings and diagnostics, plus advanced settings that stay hidden until
+  "Show advanced settings" is ticked. Settings now have plain-language labels
+  and tooltips. Window match priority is a labelled dropdown instead of a number.
+- The Setup checklist explains every failing item and shows only the button
+  that fixes it, including a new "Turn on the replay buffer" action. Once
+  everything passes it collapses to "Setup complete".
+- Added "Never capture" for apps that trigger automation by mistake. The
+  button names its target, also turns off that app's title-specific rules, and
+  scopes Java apps to their window title. Pause and Resume now show only when
+  they apply.
+- Fixed the window match priority descriptions, which had "Window title must
+  match" and "same type" swapped relative to OBS's values.
+- The per-game editor lists saved rules, so they can be found and edited
+  without focusing the game first. Folder name and replay length can be left
+  blank/0 to inherit a matching advanced rule, otherwise automatic naming and
+  the default length.
+- Diagnostics report whether setup is complete and whether OBS has created
+  the replay buffer.
+
 ## 0.8.0 - 2026-10-31
 
 - Unified install, update, and uninstall paths in an installation record. ZIP
