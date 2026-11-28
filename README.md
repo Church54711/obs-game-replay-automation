@@ -203,7 +203,7 @@ or restarts buffers it started; manual buffers retain user ownership.
 
 Enable **Play a sound when a replay is saved** for an optional Windows
 notification sound. Save confirmation is always shown in status and the OBS log;
-there are no desktop toast popups. **Warn below free space** (advanced) defaults
+there are no desktop toast popups. **Low-space warning** (advanced) defaults
 to 5 GiB; 0 disables the low-space threshold. Warnings never delete clips or
 change quality.
 

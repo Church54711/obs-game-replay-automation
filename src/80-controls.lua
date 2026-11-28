@@ -547,19 +547,21 @@ function controls.add_properties(props)
 	obs.obs_property_list_add_int(priority, "Match title, otherwise find window of same executable", 2)
 	obs.obs_property_list_add_int(priority, "Match title, otherwise find window of same type", 0)
 	obs.obs_property_list_add_int(priority, "Window title must match", 1)
-	obs.obs_properties_add_bool(advanced, "start_replay_buffer", "Start the replay buffer when a game is detected")
-	obs.obs_properties_add_bool(advanced, "restart_replay_buffer_on_game_change", "Restart the replay buffer when switching games")
-	obs.obs_properties_add_bool(advanced, "stop_replay_buffer_when_game_exits", "Stop the replay buffer when the game exits")
-	obs.obs_properties_add_int(advanced, "game_exit_stop_delay_seconds", "Wait after the game exits (seconds)", 0, 3600, 1)
-	obs.obs_properties_add_int(advanced, "low_space_gib", "Warn below free space (GiB; 0 turns the warning off)", 0, 10000, 1)
+	obs.obs_properties_add_bool(advanced, "start_replay_buffer", "Start the buffer for a detected game")
+	obs.obs_properties_add_bool(advanced, "restart_replay_buffer_on_game_change", "Restart the buffer when the game changes")
+	obs.obs_properties_add_bool(advanced, "stop_replay_buffer_when_game_exits", "Stop the buffer when the game exits")
+	obs.obs_properties_add_int(advanced, "game_exit_stop_delay_seconds", "Stop delay (seconds)", 0, 3600, 1)
+	obs.obs_properties_add_int(advanced, "low_space_gib", "Low-space warning (GiB; 0 = off)", 0, 10000, 1)
 	describe(obs.obs_properties_add_path(advanced, "fallback_root", "Fallback clip folder (optional)", obs.OBS_PATH_DIRECTORY, "", nil),
 		"Used only while the clip folder is unavailable, for example when its drive is disconnected. The folder must already exist.")
-	describe(obs.obs_properties_add_text(advanced, "game_rules", "Game folder names (game.exe|optional title=Folder Name)", obs.OBS_TEXT_MULTILINE),
-		"One rule per line. The per-game editor above is easier for most changes.")
-	describe(obs.obs_properties_add_text(advanced, "game_overrides", "Advanced per-game rules (game.exe=key=value;...)", obs.OBS_TEXT_MULTILINE),
-		"For options the editor does not show, such as anti_cheat_hook=true or root_folder=D:\\Clips. Editor rules take priority.")
-	describe(obs.obs_properties_add_text(advanced, "excluded_exes", "Ignored apps (one executable per line)", obs.OBS_TEXT_MULTILINE),
-		"These apps never trigger automation. Copy the exact name from the OBS log, for example mpc-hc64.exe.")
+	-- Short labels keep the label column narrow so checkboxes and lists in
+	-- this group are not cut off; formats are in the tooltips.
+	describe(obs.obs_properties_add_text(advanced, "game_rules", "Game folder names", obs.OBS_TEXT_MULTILINE),
+		"One rule per line: game.exe|optional title=Folder Name. The per-game editor above is easier for most changes.")
+	describe(obs.obs_properties_add_text(advanced, "game_overrides", "Advanced per-game rules", obs.OBS_TEXT_MULTILINE),
+		"One rule per line: game.exe=key=value;key=value. For options the editor does not show, such as anti_cheat_hook=true or root_folder=D:\\Clips. Editor rules take priority.")
+	describe(obs.obs_properties_add_text(advanced, "excluded_exes", "Ignored apps", obs.OBS_TEXT_MULTILINE),
+		"One executable per line. These apps never trigger automation. Copy the exact name from the OBS log, for example mpc-hc64.exe.")
 	obs.obs_property_set_visible(advanced_group, controls.settings ~= nil and obs.obs_data_get_bool(controls.settings, "show_advanced"))
 
 	controls.add_maintenance_properties(add_group(props, "group_maintenance", "Settings and diagnostics"))
