@@ -556,7 +556,7 @@ function Get-ObsLocationOverride {
         $trimmed = $line.Trim().TrimStart([char]0xFEFF)
         if ($trimmed -match '^\[(.+)\]$') { $section = $matches[1]; continue }
         if ($section -ne 'Locations' -or $trimmed -notmatch '^(Configuration|SceneCollections)=(.*)$') { continue }
-        $value = $matches[2].Trim()
+        $value = ConvertFrom-ObsIniValue $matches[2].Trim()
         if ($value -eq '') { continue }
         try { $location = [System.IO.Path]::GetFullPath($value.Replace('/', '\')).TrimEnd('\') } catch { continue }
         if ($location -ine $defaultParent -and (Test-Path -LiteralPath $location -PathType Container)) { return $location }

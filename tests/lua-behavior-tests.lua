@@ -613,5 +613,44 @@ fixture.test("refresh and fix buttons use the values shown in Basics", function(
     assert(created == [[D:\NewClips]], "Create the clip folder used the old folder: " .. tostring(created))
 end)
 
+local function editor_apply(exe, title, folder, enabled)
+    local s = controls.settings
+    s.editor_exe = exe; s.editor_title = title; s.editor_folder = folder; s.editor_seconds = 0
+    s.editor_fullscreen = true; s.editor_enabled = enabled
+    controls.apply_editor(false)
+end
+fixture.test("undoing an app-wide Never capture lets its title rules apply again", function()
+    editor_apply("game.exe", "dlc", "DLC Clips", true)
+    controls.last_detected = { pid = 1, exe = "game.exe", title = "Game Alpha", hwnd = 80, is_fullscreen = true, is_excluded = false }
+    controls.never_capture()
+    editor_apply("game.exe", "", "", true)
+    editor_apply("game.exe", "dlc", "DLC Clips", true)
+    local rule = find_game_override({ exe = "game.exe", title = "Game DLC" })
+    assert(rule.folder == "DLC Clips", "The app-wide rule shadowed the title rule: " .. controls.settings.ui_game_overrides)
+end)
+fixture.test("a Java exclusion does not shadow a more specific allowed title", function()
+    editor_apply("javaw.exe", "minecraft 1.21", "", true)
+    controls.last_detected = { pid = 2, exe = "javaw.exe", title = "Minecraft", hwnd = 81, is_fullscreen = true, is_excluded = false }
+    controls.never_capture()
+    assert(find_game_override({ exe = "javaw.exe", title = "Minecraft" }).enabled == false)
+    assert(find_game_override({ exe = "javaw.exe", title = "Minecraft 1.21" }).enabled == true,
+        "Excluding a broader title disabled an explicitly allowed one: " .. controls.settings.ui_game_overrides)
+end)
+fixture.test("never capture clears the detected app by process, not by table", function()
+    fixture.select()
+    local again = {}
+    for key, value in pairs(fixture.info) do again[key] = value end
+    controls.last_detected = again -- a later poll stored a fresh table for the same window
+    controls.never_capture()
+    assert(controls.last_detected == nil and controls.never_capture_label():find("none detected", 1, true))
+end)
+fixture.test("Check setup reports the same items as the checklist", function()
+    fixture.profile["SimpleOutput.RecRB"] = true
+    fixture.scene = { items = { ["Game Capture"] = true, ["Game Audio"] = true } }
+    controls.settings.output_root = "Clips"
+    controls.check_setup()
+    assert(controls.notice:find("1 item", 1, true), controls.notice)
+end)
+
 prune_game_identities(true)
 return table.concat(fixture.results, "\n") .. "\nLua behavioral tests passed: " .. #fixture.results

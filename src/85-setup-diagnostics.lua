@@ -146,7 +146,7 @@ function controls.check_setup()
         controls.write_probe = user_store.write_text(path, "OBS replay write check")
         if controls.write_probe then kernel32.DeleteFileW(utf8_to_wide(path)) end
     end
-    local checks, complete = controls.setup_checks()
+    local checks, complete = controls.setup_checks(nil, targets)
     local remaining = 0
     for _, check in ipairs(checks) do if not check.ok then remaining = remaining + 1 end end
     controls.notice = complete and "Setup check passed; a test file was written to the clip folder"

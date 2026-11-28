@@ -2349,9 +2349,23 @@ local function editor_rule_line(key, rule)
 	parts[#parts + 1] = "enabled=" .. tostring(rule.enabled ~= false)
 	return key .. "=" .. table.concat(parts, ";")
 end
--- Applies {exe, title, rule, remove, front} changes in one save. Existing rules
--- keep their position unless front is set; new title rules go first so they
--- win over executable-wide rules (useful when different games share
+-- Where a rule must go so it wins over broader rules for the same executable
+-- (an empty title, or a title it contains) but not over more specific ones.
+-- The first matching editor rule applies.
+local function specific_rule_position(entries, exe, title)
+	for index, entry in ipairs(entries) do
+		local text = type(entry) == "string" and entry or entry.line
+		local left = text and text:match("^([^=]+)=")
+		if left then
+			local other_exe, other_title = parse_match_expression(left)
+			if other_exe == exe and (other_title == "" or title:find(other_title, 1, true)) then return index end
+		end
+	end
+	return #entries + 1
+end
+-- Applies {exe, title, rule, remove, specific} changes in one save. Existing
+-- rules keep their position unless specific is set; new title rules go first
+-- so they win over executable-wide rules (useful when different games share
 -- javaw.exe). A failed save leaves the stored rules unchanged.
 function controls.write_editor_rules(changes)
 	local settings = controls.settings
@@ -2368,10 +2382,14 @@ function controls.write_editor_rules(changes)
 	for _, change in ipairs(changes) do
 		local key = controls.rule_key(change.exe, change.title)
 		local line = (not change.remove) and editor_rule_line(key, change.rule) or nil
-		if slots[key] and not change.front then slots[key].line = line
+		if slots[key] and not change.specific then slots[key].line = line
 		else
 			if slots[key] then slots[key].line = nil end
-			if line then table.insert(entries, (change.front or change.title ~= "") and 1 or (#entries + 1), line) end
+			if line then
+				local at = change.title ~= "" and 1 or (#entries + 1)
+				if change.specific then at = specific_rule_position(entries, change.exe, change.title) end
+				table.insert(entries, at, line)
+			end
 		end
 	end
 	local lines = {}
@@ -2552,7 +2570,7 @@ function controls.never_capture()
 		return true
 	end
 	local existing = controls.find_editor_rule(key) or {}
-	local changes = {{exe = exe, title = title, front = true, rule = {folder = existing.folder,
+	local changes = {{exe = exe, title = title, specific = true, rule = {folder = existing.folder,
 		replay_seconds = existing.replay_seconds, fullscreen_only = existing.fullscreen_only, enabled = false}}}
 	local turned_off = {}
 	if title == "" then
@@ -2571,8 +2589,11 @@ function controls.never_capture()
 		controls.notice = "Saved, but another rule still allows this window. Check Per-game settings."
 		return true
 	end
-	if active_game_pid and controls.active_info == info then deactivate_active_game() end
-	if controls.last_detected == info then controls.last_detected = nil end
+	local process_key = build_process_identity_key(info)
+	if active_game_pid and active_process_key == process_key then deactivate_active_game() end
+	if controls.last_detected and build_process_identity_key(controls.last_detected) == process_key then
+		controls.last_detected = nil
+	end
 	controls.message = "Excluded: " .. exe
 	controls.notice = "Never capturing " .. describe_target(exe, title)
 		.. ". To undo, select it under Per-game settings, tick Allow this game, and click Apply."
@@ -2851,7 +2872,7 @@ function controls.check_setup()
         controls.write_probe = user_store.write_text(path, "OBS replay write check")
         if controls.write_probe then kernel32.DeleteFileW(utf8_to_wide(path)) end
     end
-    local checks, complete = controls.setup_checks()
+    local checks, complete = controls.setup_checks(nil, targets)
     local remaining = 0
     for _, check in ipairs(checks) do if not check.ok then remaining = remaining + 1 end end
     controls.notice = complete and "Setup check passed; a test file was written to the clip folder"

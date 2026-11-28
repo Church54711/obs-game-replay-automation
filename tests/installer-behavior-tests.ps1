@@ -258,7 +258,7 @@ try {
     $relocated = New-FreshFixture 'fresh-relocated' 'user.ini' 'Fresh.json' '{"sources":[]}'
     $elsewhere = Join-Path $tempRoot 'relocated-scenes'
     New-Item -ItemType Directory -Path $elsewhere -Force | Out-Null
-    [IO.File]::WriteAllText((Join-Path $relocated.Config 'global.ini'), "[General]`r`nPre31Migrated=true`r`n[Locations]`r`nSceneCollections=$elsewhere`r`n")
+    [IO.File]::WriteAllText((Join-Path $relocated.Config 'global.ini'), "[General]`r`nPre31Migrated=true`r`n[Locations]`r`nSceneCollections=$($elsewhere.Replace([string][char]92, [string][char]92 + [char]92))`r`n")
     if ((Invoke-FreshInstall $relocated) -ne 'custom-location' -or (Get-FreshScripts $relocated).Count -ne 0) { throw 'A relocated scene collection folder was not left alone.' }
     # An invalid file hint is ignored; the collection is still found by name.
     $strange = New-FreshFixture 'fresh-strange' 'user.ini' 'Bad|Name.json' '{"sources":[]}'
