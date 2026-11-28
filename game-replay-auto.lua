@@ -2297,7 +2297,7 @@ end
 function controls.refresh(props)
 	local property = obs.obs_properties_get(props, "automation_status")
 	if property then obs.obs_property_set_description(property, controls.status_text()) end
-	controls.render_setup(props)
+	controls.render_setup(props, controls.settings)
 	controls.update_status_controls(props)
 	local saved = obs.obs_properties_get(props, "editor_saved")
 	if saved then controls.fill_saved_rules(saved) end
@@ -2322,6 +2322,18 @@ end
 function controls.rule_key(exe, title)
 	return exe .. ((title or "") ~= "" and ("|" .. title) or "")
 end
+-- Any executable name a rule line can store. Never capture and the editor
+-- share it, so every saved rule can also be edited and removed.
+function controls.valid_rule_exe(exe)
+	return exe:match("%.exe$") ~= nil and exe:sub(1, 1) ~= "#" and not exe:find('[|=;\r\n/:*?"<>]')
+		and not exe:find(string.char(92), 1, true)
+end
+-- Detection matches rules against the window title first seen for a process.
+function controls.match_info(info)
+	local identity = process_identities[build_process_identity_key(info)]
+	if identity and identity.title then return {exe = info.exe, title = identity.title, pid = info.pid} end
+	return info
+end
 function controls.find_editor_rule(key)
 	for _, rule in ipairs(controls.overrides) do
 		if controls.rule_key(rule.exe, rule.title) == key then return rule end
@@ -2337,10 +2349,10 @@ local function editor_rule_line(key, rule)
 	parts[#parts + 1] = "enabled=" .. tostring(rule.enabled ~= false)
 	return key .. "=" .. table.concat(parts, ";")
 end
--- Applies {exe, title, rule, remove} changes in one save. Existing rules keep
--- their position; new title rules go first so they win over executable-wide
--- rules (useful when different games share javaw.exe). A failed save leaves
--- the stored rules unchanged.
+-- Applies {exe, title, rule, remove, front} changes in one save. Existing rules
+-- keep their position unless front is set; new title rules go first so they
+-- win over executable-wide rules (useful when different games share
+-- javaw.exe). A failed save leaves the stored rules unchanged.
 function controls.write_editor_rules(changes)
 	local settings = controls.settings
 	local previous = obs.obs_data_get_string(settings, "ui_game_overrides")
@@ -2356,8 +2368,11 @@ function controls.write_editor_rules(changes)
 	for _, change in ipairs(changes) do
 		local key = controls.rule_key(change.exe, change.title)
 		local line = (not change.remove) and editor_rule_line(key, change.rule) or nil
-		if slots[key] then slots[key].line = line
-		elseif line then table.insert(entries, change.title ~= "" and 1 or (#entries + 1), line) end
+		if slots[key] and not change.front then slots[key].line = line
+		else
+			if slots[key] then slots[key].line = nil end
+			if line then table.insert(entries, (change.front or change.title ~= "") and 1 or (#entries + 1), line) end
+		end
 	end
 	local lines = {}
 	for _, entry in ipairs(entries) do
@@ -2431,15 +2446,15 @@ function controls.use_current()
 	if not controls.settings then return false end
 	local info = active_game_pid and controls.active_info or controls.last_detected
 	if not info then controls.notice = "Focus a game first, then return to Scripts"; return true end
-	local rule = find_game_override(info) or {}
+	local match = controls.match_info(info)
+	local rule = find_game_override(match) or {}
 	local title = rule.title
 	if title == nil then
 		title = ""
 		if info.exe == "javaw.exe" or info.exe == "java.exe" then
 			-- Suggest the title rules are matched against, up to the first
 			-- character a rule cannot store.
-			local identity = process_identities[build_process_identity_key(info)]
-			title = trim((((identity and identity.title) or info.title or ""):match("^[^|=;\r\n]*")))
+			title = trim(((match.title or ""):match("^[^|=;\r\n]*")))
 		end
 	end
 	obs.obs_data_set_string(controls.settings, "editor_exe", info.exe)
@@ -2454,7 +2469,7 @@ function controls.use_current()
 	obs.obs_data_set_bool(controls.settings, "editor_enabled", rule.enabled ~= false)
 	local key = controls.rule_key(info.exe:lower(), trim(title):lower())
 	controls.select_saved_rule(controls.settings, controls.find_editor_rule(key) and key or "")
-	controls.notice = "Loaded " .. info.exe .. '. Its clips currently go to the folder "' .. resolve_game_name(info, rule) .. '".'
+	controls.notice = "Loaded " .. info.exe .. '. Its clips currently go to the folder "' .. resolve_game_name(match, rule) .. '".'
 	return true
 end
 
@@ -2465,7 +2480,7 @@ function controls.apply_editor(remove)
 	local title = trim(obs.obs_data_get_string(settings, "editor_title")):lower()
 	local folder = trim(obs.obs_data_get_string(settings, "editor_folder"))
 	local seconds = tonumber(obs.obs_data_get_int(settings, "editor_seconds")) or 0
-	if not exe:match("^[%w_ .%-]+%.exe$") or title:find("[\r\n|=;]") then
+	if not controls.valid_rule_exe(exe) or title:find("[\r\n|=;]") then
 		controls.notice = "Enter an executable name (game.exe) and a title without |, =, ; or newlines"; return true
 	end
 	if not remove and (folder:find("[\r\n;=]") or seconds < 0 or seconds > 86400) then
@@ -2495,12 +2510,13 @@ function controls.never_capture_target()
 	if not info then return nil end
 	local exe = info.exe:lower()
 	local title = ""
-	if exe == "javaw.exe" or exe == "java.exe" then
-		-- Rules are matched against the title first seen for the process.
-		local identity = process_identities[build_process_identity_key(info)]
-		title = trim(((identity and identity.title) or info.title or ""):lower())
-	end
+	if exe == "javaw.exe" or exe == "java.exe" then title = trim((controls.match_info(info).title or ""):lower()) end
 	return info, exe, title
+end
+local function describe_target(exe, title)
+	if title == "" then return exe end
+	local shown = truncate_utf8_bytes(title, 40)
+	return exe .. ' titled "' .. shown .. (shown ~= title and '..."' or '"')
 end
 function controls.never_capture_key()
 	local info, exe, title = controls.never_capture_target()
@@ -2509,7 +2525,7 @@ end
 function controls.never_capture_label()
 	local info, exe, title = controls.never_capture_target()
 	if not info then return "Never capture current app (none detected yet)" end
-	return "Never capture " .. exe .. (title ~= "" and " (this window title)" or "")
+	return "Never capture " .. describe_target(exe, title)
 end
 -- A permanent opt-out for an app that triggered automation by mistake, saved
 -- as editor rules so it outranks default exclusions and can be undone in the
@@ -2522,18 +2538,22 @@ function controls.never_capture()
 	-- The detected app may have changed since the panel was drawn. Never act
 	-- on an app other than the one the button names; the refresh relabels it.
 	if controls.never_capture_shown ~= nil and controls.never_capture_shown ~= key then
-		controls.notice = info and ("The detected app is now " .. exe .. ". Check the button, then click it again.")
+		controls.notice = info and ("The detected app is now " .. describe_target(exe, title) .. ". Check the button, then click it again.")
 			or "No app is detected now"
 		return true
 	end
 	if not info then controls.notice = "No game detected yet"; return true end
-	if exe:find("[|=;\r\n]") or title:find("[|=;\r\n]") or ((exe == "javaw.exe" or exe == "java.exe") and title == "") then
-		controls.notice = "This window's name or title contains | = or ;, which a rule cannot store. Use Ignore current game for this session instead."
+	if (exe == "javaw.exe" or exe == "java.exe") and title == "" then
+		controls.notice = "This Java window has no title to tell it apart from other Java apps. Use Ignore current game for this session instead."
+		return true
+	end
+	if not controls.valid_rule_exe(exe) or title:find("[|=;\r\n]") then
+		controls.notice = "This app's name or window title contains characters a rule cannot store. Use Ignore current game for this session instead."
 		return true
 	end
 	local existing = controls.find_editor_rule(key) or {}
-	local changes = {{exe = exe, title = title, rule = {folder = existing.folder, replay_seconds = existing.replay_seconds,
-		fullscreen_only = existing.fullscreen_only, enabled = false}}}
+	local changes = {{exe = exe, title = title, front = true, rule = {folder = existing.folder,
+		replay_seconds = existing.replay_seconds, fullscreen_only = existing.fullscreen_only, enabled = false}}}
 	local turned_off = {}
 	if title == "" then
 		for _, rule in ipairs(controls.overrides) do
@@ -2546,7 +2566,7 @@ function controls.never_capture()
 	end
 	if not controls.write_editor_rules(changes) then return true end
 	controls.select_saved_rule(controls.settings, "")
-	local rule = find_game_override(info)
+	local rule = find_game_override(controls.match_info(info))
 	if rule and rule.enabled ~= false then
 		controls.notice = "Saved, but another rule still allows this window. Check Per-game settings."
 		return true
@@ -2554,7 +2574,7 @@ function controls.never_capture()
 	if active_game_pid and controls.active_info == info then deactivate_active_game() end
 	if controls.last_detected == info then controls.last_detected = nil end
 	controls.message = "Excluded: " .. exe
-	controls.notice = "Never capturing " .. (title ~= "" and (exe .. ' windows titled "' .. title .. '"') or exe)
+	controls.notice = "Never capturing " .. describe_target(exe, title)
 		.. ". To undo, select it under Per-game settings, tick Allow this game, and click Apply."
 		.. (#turned_off > 0 and (" This also turned off its title rules " .. table.concat(turned_off, ", ")
 			.. "; re-allow each one the same way to restore it.") or "")
@@ -2824,9 +2844,10 @@ function controls.on_basics_changed(props, property, settings)
     return controls.render_setup(props, settings)
 end
 function controls.check_setup()
-    controls.write_probe, controls.write_probe_root = false, output_root
-    if directory_exists(output_root) then
-        local path = output_root .. "\\.obs-replay-write-check-" .. tostring(math.floor(now_seconds()*1000))
+    local targets = controls.setup_targets(controls.settings)
+    controls.write_probe, controls.write_probe_root = false, targets.root
+    if targets.root_valid ~= false and directory_exists(targets.root) then
+        local path = targets.root .. "\\.obs-replay-write-check-" .. tostring(math.floor(now_seconds()*1000))
         controls.write_probe = user_store.write_text(path, "OBS replay write check")
         if controls.write_probe then kernel32.DeleteFileW(utf8_to_wide(path)) end
     end
@@ -2837,8 +2858,10 @@ function controls.check_setup()
         or ("Setup needs attention: " .. remaining .. (remaining == 1 and " item" or " items") .. " in the checklist above")
 end
 function controls.prepare_folder()
-    if not is_absolute_windows_path(output_root) then controls.notice = "Choose a full clip folder path under Basics first"; return end
-    if not user_store.mkdir(output_root) then controls.notice = "Could not create the clip folder: " .. output_root; return end
+    -- Act on the folder the checklist shows, which may not be applied yet.
+    local root = controls.setup_targets(controls.settings).root
+    if not is_absolute_windows_path(root) then controls.notice = "Choose a full clip folder path under Basics first"; return end
+    if not user_store.mkdir(root) then controls.notice = "Could not create the clip folder: " .. root; return end
     controls.check_setup()
 end
 function controls.enable_replay_buffer()
@@ -2870,6 +2893,11 @@ function controls.create_sources()
     if obs.obs_frontend_recording_active() or obs.obs_frontend_streaming_active() then
         controls.notice = "Finish recording or streaming before adding sources"; return
     end
+    local targets = controls.setup_targets(controls.settings)
+    if targets.capture == "" or targets.audio == "" then
+        controls.notice = "Enter both capture source names under Basics first"; return
+    end
+    local wanted = {{targets.capture, "game_capture"}, {targets.audio, "wasapi_process_output_capture"}}
     local scene_source = obs.obs_frontend_get_current_scene()
     local scene = scene_source and obs.obs_scene_from_source(scene_source) or nil
     if not scene then
@@ -2878,7 +2906,7 @@ function controls.create_sources()
     end
     -- Validate both names before adding either source. Never replace a source
     -- belonging to the user or silently rename their scene content.
-    for _, entry in ipairs({{game_capture_source,"game_capture"}, {game_audio_source,"wasapi_process_output_capture"}}) do
+    for _, entry in ipairs(wanted) do
         local source = obs.obs_get_source_by_name(entry[1])
         if source then
             local valid = obs.obs_source_get_unversioned_id(source) == entry[2] and not obs.obs_source_removed(source)
@@ -2887,7 +2915,7 @@ function controls.create_sources()
         end
     end
     local complete = true
-    for _, entry in ipairs({{game_capture_source,"game_capture"}, {game_audio_source,"wasapi_process_output_capture"}}) do
+    for _, entry in ipairs(wanted) do
         local source = obs.obs_get_source_by_name(entry[1])
         if not source then
             local settings = obs.obs_data_create()
@@ -2964,7 +2992,7 @@ function controls.export_diagnostics()
     controls.notice = ok and ("Diagnostic report saved: " .. path .. " (no personal paths or game names inside)") or "Could not save diagnostic report"
 end
 function controls.add_setup_properties(props)
-    obs.obs_properties_add_text(props, "setup_status", controls.setup_text(), obs.OBS_TEXT_INFO)
+    obs.obs_properties_add_text(props, "setup_status", controls.setup_text(controls.settings), obs.OBS_TEXT_INFO)
     for _, action in ipairs({
         {"create_sources","Add missing capture sources to the current scene",controls.create_sources},
         {"prepare_folder","Create the clip folder",controls.prepare_folder},
@@ -2975,7 +3003,7 @@ function controls.add_setup_properties(props)
         obs.obs_properties_add_button(props, action[1], action[2], function(p) fn(); return controls.refresh(p) end)
     end
     controls.rendered_setup_states = nil
-    controls.render_setup(props)
+    controls.render_setup(props, controls.settings)
 end
 function controls.add_maintenance_properties(props)
     obs.obs_properties_add_text(props, "settings_location", "Preferences file: " .. (user_store.path or "initializing"), obs.OBS_TEXT_INFO)

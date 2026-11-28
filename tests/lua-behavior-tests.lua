@@ -18,7 +18,9 @@ function fixture.reset()
     user_store.disabled = true; user_store.ready = false; user_store.error = nil
     controls.paused = false; controls.ignored = {}; controls.overrides = {}; controls.disk_cache = {}
     controls.last_saved = ""; controls.save_requested_at = nil; controls.notice = ""; controls.fallback_root = ""
-    controls.active_info = nil; controls.last_detected = nil; controls.settings = {}; controls.storage_warning = nil
+    controls.active_info = nil; controls.last_detected = nil; controls.storage_warning = nil
+    -- Like OBS, the dialog settings start with the script defaults.
+    controls.settings = { output_root = [[C:\Replays]], game_capture_source = "Game Capture", game_audio_source = "Game Audio" }
     controls.low_space_gib = 5; controls.sound = false; controls.last_storage_warning = nil
     controls.editor_loaded_key = nil; controls.write_probe = nil; controls.write_probe_root = nil
     controls.message = "Waiting for a game"; fixture.scene = nil
@@ -444,7 +446,7 @@ end)
 fixture.test("never capture scopes Java apps to the window title", function()
     local java = { pid = 2, exe = "javaw.exe", title = "Some Tool | Settings", class_name = "Fixture", hwnd = 20, is_fullscreen = true, is_excluded = false }
     controls.last_detected = java
-    assert(controls.never_capture_label() == "Never capture javaw.exe (this window title)")
+    assert(controls.never_capture_label() == 'Never capture javaw.exe titled "some tool | settings"', controls.never_capture_label())
     controls.never_capture()
     assert((controls.settings.ui_game_overrides or "") == "", "A title a rule cannot store was saved as a broader match")
     assert(controls.notice:find("cannot store", 1, true), controls.notice)
@@ -549,6 +551,66 @@ fixture.test("checklist uses live settings while the legacy sidecar is in charge
     local targets = controls.setup_targets({ output_root = [[D:\Elsewhere]], game_capture_source = "Dialog Capture" })
     user_store.disabled = true
     assert(targets.root == output_root and targets.capture == game_capture_source, "Checklist ignored the sidecar's values")
+end)
+
+fixture.test("rules Never capture saves can be edited and removed", function()
+    for _, exe in ipairs({"notepad++.exe", "cemu (vulkan).exe"}) do
+        fixture.reset()
+        controls.last_detected = { pid = 3, exe = exe, title = "Tool", hwnd = 50, is_fullscreen = true, is_excluded = false }
+        controls.never_capture()
+        assert(controls.settings.ui_game_overrides == exe .. "=enabled=false", controls.settings.ui_game_overrides)
+        controls.settings.editor_saved = exe
+        local props = script_properties()
+        local saved = obs.obs_properties_get(props, "editor_saved")
+        saved.modified(props, saved, controls.settings)
+        controls.apply_editor(true)
+        assert(controls.settings.ui_game_overrides == "", "Could not remove a saved rule for " .. exe .. ": " .. controls.notice)
+    end
+end)
+fixture.test("never capture wins over a broader title allow rule", function()
+    local s = controls.settings
+    for _, title in ipairs({"minecraft 1.21", "minecraft"}) do
+        s.editor_exe = "javaw.exe"; s.editor_title = title; s.editor_folder = ""; s.editor_seconds = 0
+        s.editor_fullscreen = true; s.editor_enabled = true
+        controls.apply_editor(false)
+    end
+    local java = { pid = 2, exe = "javaw.exe", title = "Minecraft 1.21", hwnd = 60, is_fullscreen = true, is_excluded = false }
+    controls.last_detected = java
+    controls.never_capture()
+    assert(find_game_override(java).enabled == false, "An earlier broader allow rule kept the window eligible")
+    assert(controls.notice:find("Never capturing", 1, true), controls.notice)
+end)
+fixture.test("Use current game uses the title detection matches against", function()
+    local s = controls.settings
+    s.editor_exe = "javaw.exe"; s.editor_title = "project a"; s.editor_folder = "A Clips"; s.editor_seconds = 0
+    s.editor_fullscreen = true; s.editor_enabled = true
+    controls.apply_editor(false)
+    local java = { pid = 2, exe = "javaw.exe", title = "Project B", hwnd = 70, is_fullscreen = true, is_excluded = false }
+    process_identities[build_process_identity_key(java)] = { title = "Project A", exe = "javaw.exe" }
+    controls.last_detected = java
+    controls.use_current()
+    assert(s.editor_folder == "A Clips" and s.editor_saved == "javaw.exe|project a", s.editor_folder .. " / " .. s.editor_saved)
+    assert(controls.notice:find('"A Clips"', 1, true), controls.notice)
+    assert(controls.never_capture_label() == 'Never capture javaw.exe titled "project a"', controls.never_capture_label())
+    process_identities = {}
+end)
+fixture.test("refresh and fix buttons use the values shown in Basics", function()
+    local s = controls.settings
+    fixture.scene = { items = { ["Game Capture"] = true, ["Game Audio"] = true } }
+    local props = script_properties()
+    s.game_capture_source = ""
+    controls.refresh(props)
+    assert(obs.obs_properties_get(props, "setup_status").text:find("Enter the name of your Game Capture source", 1, true),
+        "Refresh replaced the warning with the last applied values")
+    controls.create_sources()
+    assert(controls.notice:find("Enter both capture source names", 1, true), controls.notice)
+    s.game_capture_source = "Game Capture"; s.output_root = [[D:\NewClips]]
+    local created, mkdir = nil, user_store.mkdir
+    user_store.mkdir = function(path) created = path; return true end
+    local ok, err = pcall(controls.prepare_folder)
+    user_store.mkdir = mkdir
+    assert(ok, err)
+    assert(created == [[D:\NewClips]], "Create the clip folder used the old folder: " .. tostring(created))
 end)
 
 prune_game_identities(true)

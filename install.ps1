@@ -564,16 +564,53 @@ function Get-ObsLocationOverride {
     return $null
 }
 
+function ConvertFrom-ObsIniValue([string]$Value) {
+    # OBS escapes only backslash, CR and LF in INI values (libobs config-file.c).
+    $builder = [System.Text.StringBuilder]::new()
+    for ($i = 0; $i -lt $Value.Length; $i++) {
+        $char = $Value[$i]
+        if ($char -eq [char]92 -and $i + 1 -lt $Value.Length) {
+            $next = [string]$Value[$i + 1]
+            if ($next -ceq [string][char]92) { [void]$builder.Append([char]92); $i++; continue }
+            if ($next -ceq 'r') { [void]$builder.Append([char]13); $i++; continue }
+            if ($next -ceq 'n') { [void]$builder.Append([char]10); $i++; continue }
+        }
+        [void]$builder.Append($char)
+    }
+    return $builder.ToString()
+}
+
+function ConvertFrom-JsonStringToken([string]$Token) {
+    # Decodes one JSON string token without PowerShell's type conversion
+    # (PowerShell 7 turns date-like strings into dates).
+    $builder = [System.Text.StringBuilder]::new()
+    for ($i = 1; $i -lt $Token.Length - 1; $i++) {
+        $char = $Token[$i]
+        if ($char -ne [char]92) { [void]$builder.Append($char); continue }
+        $i++
+        switch -CaseSensitive ([string]$Token[$i]) {
+            'n' { [void]$builder.Append([char]10) }
+            'r' { [void]$builder.Append([char]13) }
+            't' { [void]$builder.Append([char]9) }
+            'b' { [void]$builder.Append([char]8) }
+            'f' { [void]$builder.Append([char]12) }
+            'u' { [void]$builder.Append([char][Convert]::ToInt32($Token.Substring($i + 1, 4), 16)); $i += 4 }
+            default { [void]$builder.Append($Token[$i]) }
+        }
+    }
+    return $builder.ToString()
+}
+
 function Get-SceneCollectionName([string]$Path) {
     # OBS identifies a collection by its internal "name", or by its file name
-    # when that is empty. Unreadable files are never treated as a match.
+    # when that is empty. Returns $null when the file cannot be read.
     try {
         $text = [System.IO.File]::ReadAllText($Path)
         $root = Skip-JsonWhitespace $text 0
         if ($root -ge $text.Length -or $text[$root] -ne '{') { return $null }
-        $member = @((Get-JsonObjectMembers $text $root).Members | Where-Object { $_.Key -ceq 'name' })
-        if ($member.Count -eq 1 -and $text[$member[0].Start] -eq '"') {
-            $value = [string]($text.Substring($member[0].Start, $member[0].End - $member[0].Start) | ConvertFrom-Json)
+        $member = @((Get-JsonObjectMembers $text $root 'name').Members | Where-Object { $_.Key -ceq 'name' })
+        if ($member.Count -ge 1 -and $text[$member[0].Start] -eq '"') {
+            $value = ConvertFrom-JsonStringToken $text.Substring($member[0].Start, $member[0].End - $member[0].Start)
             if ($value -ne '') { return $value }
         }
         return [System.IO.Path]::GetFileNameWithoutExtension($Path)
@@ -585,9 +622,11 @@ function Get-CurrentSceneCollectionPath {
 
     # OBS starts with the collection named by [Basic] SceneCollection (user.ini
     # on OBS 31+, global.ini before). SceneCollectionFile is only a hint, so
-    # each candidate's internal name must match.
+    # each candidate's internal name must match. Unreadable reports whether a
+    # candidate that might have been the collection could not be read.
+    $result = [pscustomobject]@{ Path = $null; Unreadable = $false }
     $sceneDirectory = Join-Path $ConfigRoot 'basic\scenes'
-    if (-not (Test-Path -LiteralPath $sceneDirectory -PathType Container)) { return $null }
+    if (-not (Test-Path -LiteralPath $sceneDirectory -PathType Container)) { return $result }
     foreach ($iniName in @('user.ini', 'global.ini')) {
         $iniPath = Join-Path $ConfigRoot $iniName
         if (-not (Test-Path -LiteralPath $iniPath -PathType Leaf)) { continue }
@@ -598,8 +637,8 @@ function Get-CurrentSceneCollectionPath {
             $trimmed = $line.Trim().TrimStart([char]0xFEFF)
             if ($trimmed -match '^\[(.+)\]$') { $section = $matches[1]; continue }
             if ($section -ne 'Basic') { continue }
-            if ($trimmed -match '^SceneCollection=(.*)$') { $name = $matches[1].Trim() }
-            elseif ($trimmed -match '^SceneCollectionFile=(.*)$') { $fileName = $matches[1].Trim() }
+            if ($trimmed -match '^SceneCollection=(.*)$') { $name = ConvertFrom-ObsIniValue $matches[1].Trim() }
+            elseif ($trimmed -match '^SceneCollectionFile=(.*)$') { $fileName = ConvertFrom-ObsIniValue $matches[1].Trim() }
         }
         if ([string]::IsNullOrEmpty($name)) { continue }
         $candidates = [System.Collections.Generic.List[string]]::new()
@@ -613,13 +652,14 @@ function Get-CurrentSceneCollectionPath {
             if ($file.Extension -ieq '.json' -and -not $candidates.Contains($file.FullName)) { $candidates.Add($file.FullName) }
         }
         foreach ($candidate in $candidates) {
-            if ((Test-Path -LiteralPath $candidate -PathType Leaf) -and (Get-SceneCollectionName $candidate) -ceq $name) {
-                return $candidate
-            }
+            if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+            $candidateName = Get-SceneCollectionName $candidate
+            if ($null -eq $candidateName) { $result.Unreadable = $true; continue }
+            if ($candidateName -ceq $name) { $result.Path = $candidate; $result.Unreadable = $false; return $result }
         }
-        return $null
+        return $result
     }
-    return $null
+    return $result
 }
 
 # Minimal JSON scanning so registration can insert one entry into a scene
@@ -662,7 +702,8 @@ function Skip-JsonValue([string]$Text, [int]$Index) {
         $Index++
     }
 }
-function Get-JsonObjectMembers([string]$Text, [int]$Open) {
+function Get-JsonObjectMembers([string]$Text, [int]$Open, [string]$StopAtKey) {
+    # With StopAtKey, returns as soon as that key is read (Close is then -1).
     $members = [System.Collections.Generic.List[object]]::new()
     $index = $Open + 1
     while ($true) {
@@ -681,6 +722,7 @@ function Get-JsonObjectMembers([string]$Text, [int]$Open) {
         $valueStart = Skip-JsonWhitespace $Text ($index + 1)
         $valueEnd = Skip-JsonValue $Text $valueStart
         $members.Add([pscustomobject]@{ Key = $key; Start = $valueStart; End = $valueEnd })
+        if ($StopAtKey -and $key -ceq $StopAtKey) { return [pscustomobject]@{ Close = -1; Members = $members.ToArray() } }
         $index = $valueEnd
     }
 }
@@ -724,8 +766,15 @@ function Register-ObsScript {
     # never re-serializes the collection: the only change is the inserted entry.
     $result = [pscustomobject]@{ Status = 'no-collection'; ScenePath = $null; OtherPath = $null; BackupPath = $null }
     if ($null -ne (Get-ObsLocationOverride -ConfigRoot $ConfigRoot)) { $result.Status = 'custom-location'; return $result }
-    $scenePath = Get-CurrentSceneCollectionPath -ConfigRoot $ConfigRoot
-    if ($null -eq $scenePath) { return $result }
+    $current = Get-CurrentSceneCollectionPath -ConfigRoot $ConfigRoot
+    if ($null -eq $current.Path) {
+        if ($current.Unreadable) {
+            Write-Warning 'The current OBS scene collection could not be read, so setup left it unchanged. Add the script in Tools > Scripts instead.'
+            $result.Status = 'unreadable'
+        }
+        return $result
+    }
+    $scenePath = $current.Path
     $result.ScenePath = $scenePath
     $entryPath = $ScriptPath.Replace('\', '/')
     $entryJson = '{"path":' + (ConvertTo-Json -InputObject $entryPath -Compress) + ',"settings":{}}'
@@ -1315,6 +1364,8 @@ switch ($scriptRegistration.Status) {
     default {
         if ($scriptRegistration.Status -eq 'custom-location') {
             Write-Host "OBS keeps your scene collections in a custom location, so setup left them unchanged."
+        } elseif ($scriptRegistration.Status -eq 'unreadable') {
+            Write-Host "Your current OBS scene collection could not be read, so setup left it unchanged."
         } elseif ($scriptRegistration.Status -eq 'no-collection') {
             Write-Host "No OBS scene collection was found yet (has OBS been opened at least once?)."
         }

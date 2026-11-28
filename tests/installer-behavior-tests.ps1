@@ -274,17 +274,29 @@ try {
     # "modul" + backslash + "u0065s" decodes to "modules".
     $escaped = New-FreshFixture 'fresh-escaped-key' 'user.ini' 'Fresh.json' ('{"modul' + [char]92 + 'u0065s":{"scripts-tool":[]},"sources":[]}')
     $escapedBefore = (Get-FileHash -LiteralPath (Join-Path $escaped.Config 'basic\scenes\Fresh.json')).Hash
-    if ((Invoke-FreshInstall $escaped 3>$null) -notin @('unreadable', 'no-collection') -or (Get-FileHash -LiteralPath (Join-Path $escaped.Config 'basic\scenes\Fresh.json')).Hash -ne $escapedBefore) {
+    if ((Invoke-FreshInstall $escaped 3>$null) -ne 'unreadable' -or (Get-FileHash -LiteralPath (Join-Path $escaped.Config 'basic\scenes\Fresh.json')).Hash -ne $escapedBefore) {
         throw 'An escaped JSON key was not left alone.'
     }
     $odd = New-FreshFixture 'fresh-odd-entry' 'user.ini' 'Fresh.json' '{"sources":[],"modules":{"scripts-tool":[{"path":"C:/bad|<name>.lua","settings":{}},{"settings":{}},"text"]}}'
     if ((Invoke-FreshInstall $odd) -ne 'registered' -or (Get-FreshScripts $odd).Count -ne 4) { throw 'Malformed unrelated script entries broke registration.' }
     $unreadable = New-FreshFixture 'fresh-unreadable' 'user.ini' 'Fresh.json' '{"sources":['
     $unreadableBefore = (Get-FileHash -LiteralPath (Join-Path $unreadable.Config 'basic\scenes\Fresh.json')).Hash
-    if ((Invoke-FreshInstall $unreadable 3>$null) -notin @('unreadable', 'no-collection') -or (Get-FileHash -LiteralPath (Join-Path $unreadable.Config 'basic\scenes\Fresh.json')).Hash -ne $unreadableBefore) {
+    if ((Invoke-FreshInstall $unreadable 3>$null) -ne 'unreadable' -or (Get-FileHash -LiteralPath (Join-Path $unreadable.Config 'basic\scenes\Fresh.json')).Hash -ne $unreadableBefore) {
         throw 'A malformed scene collection was changed or failed the installation.'
     }
     Write-Host 'PASS registration handles reinstall, relocated collections, invalid names, odd entries, and malformed scenes'
+
+    # OBS escapes backslashes in INI values, and PowerShell 7 must not turn a
+    # date-like collection name into a date before comparing names.
+    $backslashName = 'Campaign' + [char]92 + 'Tutorial'
+    $iniEscaped = 'Campaign' + [char]92 + [char]92 + 'Tutorial'
+    $backslash = New-FreshFixture 'fresh-ini-escape' 'user.ini' 'Campaign.json' '{"sources":[]}' $iniEscaped
+    [IO.File]::WriteAllText((Join-Path $backslash.Config 'basic\scenes\Campaign.json'), ('{"name":' + (ConvertTo-Json -InputObject $backslashName -Compress) + ',"sources":[]}'))
+    if ((Invoke-FreshInstall $backslash) -ne 'registered') { throw 'An escaped collection name in the INI was not decoded.' }
+    $dated = New-FreshFixture 'fresh-date-name' 'user.ini' 'Dated.json' '{"sources":[]}' '2026-11-28T12:00:00Z'
+    [IO.File]::WriteAllText((Join-Path $dated.Config 'basic\scenes\Dated.json'), '{"name":"2026-11-28T12:00:00Z","sources":[]}')
+    if ((Invoke-FreshInstall $dated) -ne 'registered') { throw 'A date-like collection name was not matched.' }
+    Write-Host 'PASS registration decodes OBS INI escapes and keeps collection names as text'
 
     # Test the path parser without running installer entrypoint code.
     $tokens = $null; $errors = $null

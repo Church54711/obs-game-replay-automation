@@ -139,9 +139,10 @@ function controls.on_basics_changed(props, property, settings)
     return controls.render_setup(props, settings)
 end
 function controls.check_setup()
-    controls.write_probe, controls.write_probe_root = false, output_root
-    if directory_exists(output_root) then
-        local path = output_root .. "\\.obs-replay-write-check-" .. tostring(math.floor(now_seconds()*1000))
+    local targets = controls.setup_targets(controls.settings)
+    controls.write_probe, controls.write_probe_root = false, targets.root
+    if targets.root_valid ~= false and directory_exists(targets.root) then
+        local path = targets.root .. "\\.obs-replay-write-check-" .. tostring(math.floor(now_seconds()*1000))
         controls.write_probe = user_store.write_text(path, "OBS replay write check")
         if controls.write_probe then kernel32.DeleteFileW(utf8_to_wide(path)) end
     end
@@ -152,8 +153,10 @@ function controls.check_setup()
         or ("Setup needs attention: " .. remaining .. (remaining == 1 and " item" or " items") .. " in the checklist above")
 end
 function controls.prepare_folder()
-    if not is_absolute_windows_path(output_root) then controls.notice = "Choose a full clip folder path under Basics first"; return end
-    if not user_store.mkdir(output_root) then controls.notice = "Could not create the clip folder: " .. output_root; return end
+    -- Act on the folder the checklist shows, which may not be applied yet.
+    local root = controls.setup_targets(controls.settings).root
+    if not is_absolute_windows_path(root) then controls.notice = "Choose a full clip folder path under Basics first"; return end
+    if not user_store.mkdir(root) then controls.notice = "Could not create the clip folder: " .. root; return end
     controls.check_setup()
 end
 function controls.enable_replay_buffer()
@@ -185,6 +188,11 @@ function controls.create_sources()
     if obs.obs_frontend_recording_active() or obs.obs_frontend_streaming_active() then
         controls.notice = "Finish recording or streaming before adding sources"; return
     end
+    local targets = controls.setup_targets(controls.settings)
+    if targets.capture == "" or targets.audio == "" then
+        controls.notice = "Enter both capture source names under Basics first"; return
+    end
+    local wanted = {{targets.capture, "game_capture"}, {targets.audio, "wasapi_process_output_capture"}}
     local scene_source = obs.obs_frontend_get_current_scene()
     local scene = scene_source and obs.obs_scene_from_source(scene_source) or nil
     if not scene then
@@ -193,7 +201,7 @@ function controls.create_sources()
     end
     -- Validate both names before adding either source. Never replace a source
     -- belonging to the user or silently rename their scene content.
-    for _, entry in ipairs({{game_capture_source,"game_capture"}, {game_audio_source,"wasapi_process_output_capture"}}) do
+    for _, entry in ipairs(wanted) do
         local source = obs.obs_get_source_by_name(entry[1])
         if source then
             local valid = obs.obs_source_get_unversioned_id(source) == entry[2] and not obs.obs_source_removed(source)
@@ -202,7 +210,7 @@ function controls.create_sources()
         end
     end
     local complete = true
-    for _, entry in ipairs({{game_capture_source,"game_capture"}, {game_audio_source,"wasapi_process_output_capture"}}) do
+    for _, entry in ipairs(wanted) do
         local source = obs.obs_get_source_by_name(entry[1])
         if not source then
             local settings = obs.obs_data_create()
@@ -279,7 +287,7 @@ function controls.export_diagnostics()
     controls.notice = ok and ("Diagnostic report saved: " .. path .. " (no personal paths or game names inside)") or "Could not save diagnostic report"
 end
 function controls.add_setup_properties(props)
-    obs.obs_properties_add_text(props, "setup_status", controls.setup_text(), obs.OBS_TEXT_INFO)
+    obs.obs_properties_add_text(props, "setup_status", controls.setup_text(controls.settings), obs.OBS_TEXT_INFO)
     for _, action in ipairs({
         {"create_sources","Add missing capture sources to the current scene",controls.create_sources},
         {"prepare_folder","Create the clip folder",controls.prepare_folder},
@@ -290,7 +298,7 @@ function controls.add_setup_properties(props)
         obs.obs_properties_add_button(props, action[1], action[2], function(p) fn(); return controls.refresh(p) end)
     end
     controls.rendered_setup_states = nil
-    controls.render_setup(props)
+    controls.render_setup(props, controls.settings)
 end
 function controls.add_maintenance_properties(props)
     obs.obs_properties_add_text(props, "settings_location", "Preferences file: " .. (user_store.path or "initializing"), obs.OBS_TEXT_INFO)
