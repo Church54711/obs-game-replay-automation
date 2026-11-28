@@ -553,7 +553,7 @@ function Get-ObsLocationOverride {
     $defaultParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $ConfigRoot)).TrimEnd('\')
     $section = ''
     foreach ($line in [System.IO.File]::ReadAllLines($globalIni)) {
-        $trimmed = $line.Trim().TrimStart([char]0xFEFF)
+        $trimmed = $line.TrimStart([char]0xFEFF).Trim()
         if ($trimmed -match '^\[(.+)\]$') { $section = $matches[1]; continue }
         if ($section -ne 'Locations' -or $trimmed -notmatch '^(Configuration|SceneCollections)=(.*)$') { continue }
         $value = ConvertFrom-ObsIniValue $matches[2].Trim()
@@ -624,7 +624,7 @@ function Get-CurrentSceneCollectionPath {
     # on OBS 31+, global.ini before). SceneCollectionFile is only a hint, so
     # each candidate's internal name must match. Unreadable reports whether a
     # candidate that might have been the collection could not be read.
-    $result = [pscustomobject]@{ Path = $null; Unreadable = $false }
+    $result = [pscustomobject]@{ Path = $null; Name = $null; Unreadable = $false }
     $sceneDirectory = Join-Path $ConfigRoot 'basic\scenes'
     if (-not (Test-Path -LiteralPath $sceneDirectory -PathType Container)) { return $result }
     foreach ($iniName in @('user.ini', 'global.ini')) {
@@ -634,7 +634,7 @@ function Get-CurrentSceneCollectionPath {
         $name = $null
         $fileName = $null
         foreach ($line in [System.IO.File]::ReadAllLines($iniPath)) {
-            $trimmed = $line.Trim().TrimStart([char]0xFEFF)
+            $trimmed = $line.TrimStart([char]0xFEFF).Trim()
             if ($trimmed -match '^\[(.+)\]$') { $section = $matches[1]; continue }
             if ($section -ne 'Basic') { continue }
             if ($trimmed -match '^SceneCollection=(.*)$') { $name = ConvertFrom-ObsIniValue $matches[1].Trim() }
@@ -655,7 +655,7 @@ function Get-CurrentSceneCollectionPath {
             if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
             $candidateName = Get-SceneCollectionName $candidate
             if ($null -eq $candidateName) { $result.Unreadable = $true; continue }
-            if ($candidateName -ceq $name) { $result.Path = $candidate; $result.Unreadable = $false; return $result }
+            if ($candidateName -ceq $name) { $result.Path = $candidate; $result.Name = $name; $result.Unreadable = $false; return $result }
         }
         return $result
     }
@@ -764,7 +764,7 @@ function Register-ObsScript {
     # Adds this script to the current scene collection's Tools > Scripts list,
     # in the format OBS saves. Never adds a second copy of the automation, and
     # never re-serializes the collection: the only change is the inserted entry.
-    $result = [pscustomobject]@{ Status = 'no-collection'; ScenePath = $null; OtherPath = $null; BackupPath = $null }
+    $result = [pscustomobject]@{ Status = 'no-collection'; ScenePath = $null; SceneName = $null; OtherPath = $null; BackupPath = $null }
     if ($null -ne (Get-ObsLocationOverride -ConfigRoot $ConfigRoot)) { $result.Status = 'custom-location'; return $result }
     $current = Get-CurrentSceneCollectionPath -ConfigRoot $ConfigRoot
     if ($null -eq $current.Path) {
@@ -775,6 +775,7 @@ function Register-ObsScript {
         return $result
     }
     $scenePath = $current.Path
+    $result.SceneName = $current.Name
     $result.ScenePath = $scenePath
     $entryPath = $ScriptPath.Replace('\', '/')
     $entryJson = '{"path":' + (ConvertTo-Json -InputObject $entryPath -Compress) + ',"settings":{}}'
@@ -1234,7 +1235,7 @@ try {
     }
     # Fresh installs load the script for the user. Upgrades never re-add a
     # script the user removed. Scene files are covered by the rollback above.
-    $scriptRegistration = [pscustomobject]@{ Status = 'skipped'; ScenePath = $null; OtherPath = $null; BackupPath = $null }
+    $scriptRegistration = [pscustomobject]@{ Status = 'skipped'; ScenePath = $null; SceneName = $null; OtherPath = $null; BackupPath = $null }
     if (-not $runtimeExisted -and -not $SkipScriptRegistration) {
         $scriptRegistration = Register-ObsScript -ConfigRoot $resolvedObsConfigRoot -ScriptPath $scriptTarget
     }
@@ -1347,7 +1348,7 @@ if (-not [string]::IsNullOrWhiteSpace($ScriptRegistrationResultFile)) {
 Write-Host ""
 switch ($scriptRegistration.Status) {
     'registered' {
-        Write-Host "  OBS script:    added to scene collection '$([System.IO.Path]::GetFileNameWithoutExtension($scriptRegistration.ScenePath))'"
+        Write-Host "  OBS script:    added to scene collection '$($scriptRegistration.SceneName)'"
         Write-Host "  Scene backup:  $($scriptRegistration.BackupPath)"
         Write-Host ""
         Write-Host "Next: open OBS, then Tools > Scripts > game-replay-auto.lua, and work through the Setup checklist."

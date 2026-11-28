@@ -232,9 +232,10 @@ then click **Apply game settings**. You can also type an executable name
 directly. Use a title match to distinguish games sharing `javaw.exe`;
 current-game selection suggests the title for Java games.
 
-Leave the folder name blank to name the folder automatically, and set the
-replay length to 0 to use your default. Those rules then follow later changes
-to the defaults. **Use current game** leaves the folder blank unless a rule
+Leave the folder name blank and set the replay length to 0 to use the
+defaults: the values of a matching Advanced per-game rule if there is one,
+otherwise a folder named after the game and your default replay length. Those
+rules then follow later changes to the defaults. **Use current game** leaves the folder blank unless a rule
 already sets one, and tells you which folder the game's clips go to now.
 Choosing **New rule** clears the editor.
 

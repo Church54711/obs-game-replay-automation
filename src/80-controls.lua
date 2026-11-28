@@ -347,6 +347,10 @@ end
 function controls.never_capture_target()
 	local info = active_game_pid and controls.active_info or controls.last_detected
 	if not info then return nil end
+	-- An app whose rules already exclude it is not a target; a later poll may
+	-- store it again while it stays in front.
+	local rule = find_game_override(controls.match_info(info))
+	if rule and rule.enabled == false then return nil end
 	local exe = info.exe:lower()
 	local title = ""
 	if exe == "javaw.exe" or exe == "java.exe" then title = trim((controls.match_info(info).title or ""):lower()) end
@@ -389,6 +393,22 @@ function controls.never_capture()
 	if not controls.valid_rule_exe(exe) or title:find("[|=;\r\n]") then
 		controls.notice = "This app's name or window title contains characters a rule cannot store. Use Ignore current game for this session instead."
 		return true
+	end
+	if title ~= "" then
+		-- The exclusion goes before the first broader rule for this executable.
+		-- A more specific allow rule listed after that broader rule could not
+		-- stay ahead of it, so leave the rules to the user instead.
+		local broader_seen = false
+		for _, rule in ipairs(controls.overrides) do
+			if rule.exe == exe and rule.title ~= title then
+				if rule.title == "" or title:find(rule.title, 1, true) then broader_seen = true
+				elseif broader_seen and rule.enabled ~= false and rule.title:find(title, 1, true) then
+					controls.notice = 'Excluding this window would override your rule for "' .. rule.title
+						.. '". Adjust the rules under Per-game settings instead.'
+					return true
+				end
+			end
+		end
 	end
 	local existing = controls.find_editor_rule(key) or {}
 	local changes = {{exe = exe, title = title, specific = true, rule = {folder = existing.folder,
@@ -498,7 +518,8 @@ function controls.add_properties(props)
 	obs.obs_properties_add_text(games, "editor_exe", "Executable", obs.OBS_TEXT_DEFAULT)
 	describe(obs.obs_properties_add_text(games, "editor_title", "Window title contains (optional)", obs.OBS_TEXT_DEFAULT),
 		"Use this to tell apart games that share an executable, such as javaw.exe.")
-	obs.obs_properties_add_text(games, "editor_folder", "Folder name (blank names it automatically)", obs.OBS_TEXT_DEFAULT)
+	describe(obs.obs_properties_add_text(games, "editor_folder", "Folder name (blank uses the default)", obs.OBS_TEXT_DEFAULT),
+		"Blank uses the folder from a matching advanced rule, otherwise a name taken from the game.")
 	obs.obs_properties_add_int(games, "editor_seconds", "Replay length (seconds; 0 uses the default)", 0, 86400, 1)
 	obs.obs_properties_add_bool(games, "editor_fullscreen", "Require fullscreen for this game")
 	obs.obs_properties_add_bool(games, "editor_enabled", "Allow this game (overrides ignored apps)")

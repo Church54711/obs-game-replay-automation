@@ -165,7 +165,9 @@ function controls.enable_replay_buffer()
     local section = obs.config_get_string(profile, "Output", "Mode") == "Advanced" and "AdvOut" or "SimpleOutput"
     local previous = obs.config_get_bool(profile, section, "RecRB")
     obs.config_set_bool(profile, section, "RecRB", true)
-    if obs.config_save(profile) ~= 0 then
+    -- Write through a temporary file and keep a backup, so an interrupted
+    -- write cannot truncate the user's profile.
+    if obs.config_save_safe(profile, "tmp", "bak") ~= 0 then
         -- Keep the panel truthful: a failed save leaves the setting off and the
         -- button available.
         obs.config_set_bool(profile, section, "RecRB", previous)
@@ -191,6 +193,9 @@ function controls.create_sources()
     local targets = controls.setup_targets(controls.settings)
     if targets.capture == "" or targets.audio == "" then
         controls.notice = "Enter both capture source names under Basics first"; return
+    end
+    if targets.capture == targets.audio then
+        controls.notice = "Use different names for the Game Capture and Application Audio Capture sources"; return
     end
     local wanted = {{targets.capture, "game_capture"}, {targets.audio, "wasapi_process_output_capture"}}
     local scene_source = obs.obs_frontend_get_current_scene()

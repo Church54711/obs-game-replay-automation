@@ -13,6 +13,7 @@ local required_obs_functions = {
 	"config_has_user_value",
 	"config_remove_value",
 	"config_save",
+	"config_save_safe",
 	"config_set_bool",
 	"config_set_int",
 	"config_set_string",

@@ -34,6 +34,7 @@ obslua = {
     config_has_user_value = function(config, section, key) return config[section .. "." .. key] ~= nil end,
     config_remove_value = function(config, section, key) config[section .. "." .. key] = nil end,
     config_save = function() return fixture.config_save_result or 0 end,
+    config_save_safe = function() return fixture.config_save_result or 0 end,
     obs_frontend_replay_buffer_active = function() return fixture.active end,
     obs_frontend_replay_buffer_start = function()
         fixture.starts = fixture.starts + 1

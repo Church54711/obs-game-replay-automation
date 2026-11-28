@@ -652,5 +652,28 @@ fixture.test("Check setup reports the same items as the checklist", function()
     assert(controls.notice:find("1 item", 1, true), controls.notice)
 end)
 
+fixture.test("never capture refuses when it would override a more specific allow rule", function()
+    editor_apply("javaw.exe", "minecraft 1.21", "", true)
+    editor_apply("javaw.exe", "mine", "", true) -- a newer, broader rule listed first
+    local before = controls.settings.ui_game_overrides
+    controls.last_detected = { pid = 2, exe = "javaw.exe", title = "Minecraft", hwnd = 90, is_fullscreen = true, is_excluded = false }
+    controls.never_capture()
+    assert(controls.settings.ui_game_overrides == before, "Never capture overrode an allowed title: " .. controls.settings.ui_game_overrides)
+    assert(controls.notice:find('your rule for "minecraft 1.21"', 1, true), controls.notice)
+end)
+fixture.test("an app already excluded by its rules is not offered again", function()
+    local app = { pid = 3, exe = "tool.exe", title = "Tool", hwnd = 91, is_fullscreen = true, is_excluded = false }
+    controls.last_detected = app
+    controls.never_capture()
+    controls.last_detected = app -- a later poll while it stays in front
+    assert(controls.never_capture_label():find("none detected", 1, true), controls.never_capture_label())
+end)
+fixture.test("adding sources refuses one name for both sources", function()
+    controls.settings.game_audio_source = "Game Capture"
+    fixture.scene = { items = {} }
+    controls.create_sources()
+    assert(controls.notice:find("different names", 1, true), controls.notice)
+end)
+
 prune_game_identities(true)
 return table.concat(fixture.results, "\n") .. "\nLua behavioral tests passed: " .. #fixture.results
