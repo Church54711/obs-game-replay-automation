@@ -888,7 +888,7 @@ function Select-UpdateCheckPreference {
 
     $existingTask = Get-UpdateTask
     $suffix = if ($null -ne $existingTask) { '[Y/n]' } else { '[Y/n]' }
-    $answer = Read-Host "Enable a daily GitHub update notification $suffix"
+    $answer = Read-Host "Also show a daily desktop update notification (OBS shows updates in Tools > Scripts) $suffix"
     return -not ($answer -match '^(?i)n(?:o)?$')
 }
 

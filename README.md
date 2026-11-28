@@ -18,7 +18,8 @@ For releases with a Windows installer, download
 [Releases page](https://github.com/Church54711/obs-game-replay-automation/releases).
 Close OBS, run Setup, approve the administrator prompt, and confirm the detected
 OBS folder. Fresh installations offer a replay-folder chooser; upgrades keep
-the existing configuration exactly. Daily update notifications are optional.
+the existing configuration exactly. OBS shows new releases at the top of the
+script's panel (see [Updates](#updates)); daily desktop notifications are optional.
 
 Setup adds Start Menu shortcuts and an entry in Windows **Settings > Apps >
 Installed apps**. On a first install it also adds the script to your current
@@ -43,7 +44,8 @@ its exact script registration from existing scene collections. It keeps replay
 clips, the sidecar configuration, capture sources, profiles, unrelated scripts,
 and recovery backups. Version 0.8 settings and hotkeys remain in the user
 settings folder. Old scene-based settings also remain in uninstall recovery copies.
-The initial setup builds are unsigned; Windows may show an unknown publisher.
+Setup is not code-signed, so Windows may warn before it runs; see
+[If Windows says it protected your PC](#if-windows-says-it-protected-your-pc).
 
 The ZIP package is also available:
 
@@ -56,8 +58,9 @@ The ZIP package is also available:
 4. Approve the Windows administrator prompt.
 5. Enter or paste the folder where replay clips should be saved. Press Enter to
    accept the default Videos\OBS Replays folder.
-6. Choose whether setup should enable a limited-privilege daily update
-   notification. It is enabled by default when you press Enter.
+6. Choose whether setup should also show a limited-privilege daily desktop
+   update notification. OBS itself shows updates in Tools > Scripts. The
+   notification is enabled by default when you press Enter.
 7. Open OBS. Setup adds the script to your current scene collection; if it
    printed a "Final OBS step" instead, open Tools > Scripts, click +, and select
    the exact Lua path it printed.
@@ -95,6 +98,30 @@ including the legacy `data\obs-plugins\frontend-tools\scripts` directory.
 Lua scripts are loaded by their saved absolute path; they do not use OBS's
 native plugin discovery. This avoids depending on the OBS 33 `core` layout or
 the planned removal of legacy native plugin loading in OBS 34.
+
+### If Windows says it protected your PC
+
+The Setup EXE and the ZIP's install command are not code-signed, so Windows
+may warn the first time you run one:
+
+- "Windows protected your PC" with an unknown publisher: click **More info**,
+  then **Run anyway**.
+- "The publisher could not be verified": click **Run**.
+
+If your browser warns that the file is not commonly downloaded, choose to keep
+it.
+
+To confirm the file is the one this project's GitHub workflow built, compare
+its SHA-256 hash with the `.sha256.txt` file published beside it on the
+Releases page. In PowerShell, in the folder you downloaded to:
+
+    Get-FileHash .\obs-game-replay-automation-<version>-setup.exe -Algorithm SHA256
+
+The hash must match the first value in
+`obs-game-replay-automation-<version>-setup.exe.sha256.txt` (letter case does
+not matter). For the ZIP, check `obs-game-replay-automation-<version>.zip`
+against its `.zip.sha256.txt` the same way. If a hash does not match, delete
+the download and get it again from the Releases page.
 
 ## OBS compatibility
 
@@ -146,8 +173,11 @@ things you need first are at the top:
 4. **Per-game settings**: the per-game editor.
 5. **Show advanced settings** reveals detection tuning, replay-buffer behavior,
    storage warnings, the fallback folder, and the free-form rule fields.
-6. **Settings and diagnostics**: import/export, live status, and the
-   diagnostic report.
+6. **Settings and diagnostics**: import/export, live status, the
+   diagnostic report, and update checks.
+
+When a newer release exists, an **Update available** group appears above Setup.
+See [Updates](#updates).
 
 The panel is a snapshot. Click **Refresh status** for a current one; every
 button also refreshes it. Hover the info icon beside a setting for an
@@ -316,6 +346,34 @@ or select the app in the per-game editor and tick **Allow this game**.
 
 ## Updates
 
+### In OBS
+
+Once a day, the script asks GitHub for the newest stable release. When one is
+newer than yours, an **Update available** group appears at the top of
+**Tools > Scripts > game-replay-auto.lua**, the Status text and live status
+page mention it, and the OBS log records it.
+
+- **Install update** opens the updater described below. It asks you to close
+  OBS, then installs the release and keeps your settings and clip folder.
+- **What's new** opens the release page. Without the installed updater, for
+  example after a manual copy of the script, it is the only button, and you
+  download the release from there.
+
+The check runs in the background through Windows' own `curl.exe`, hidden and
+at low priority, so OBS and your game never wait on the network. An automatic
+check also waits until no game is detected and OBS is not recording or
+streaming. It sends one
+HTTPS request to `api.github.com`; the only thing it says about you is the
+script version in its User-Agent. No settings, folders, game names, or OBS
+data are sent. The answer is remembered in `update-check.json` beside the user
+settings, so restarting OBS does not repeat the request.
+
+To turn the automatic check off, clear **Check for updates once a day** under
+**Settings and diagnostics**. **Check for updates now** still works when you
+want it; click **Refresh status** a few seconds later to see the answer.
+
+### Updater
+
 Version 0.4.0 and later install version metadata and a one-click updater beside
 the Lua script. Open the Windows Start Menu, find OBS Game Replay Automation,
 and choose Check for Updates. Launching it is the update confirmation: when a
@@ -324,9 +382,9 @@ verifies its SHA-256 checksum and GitHub asset digest when available, validates
 the embedded VERSION and manifest, and then runs setup without another text
 prompt.
 
-If daily update notifications were enabled during setup, Windows runs a
+If daily desktop notifications were enabled during setup, Windows runs a
 limited-privilege check at 12:00 PM and runs it later when that time was missed.
-The scheduled check can only notify. Installing into Program Files still uses
+It works even when OBS is closed, and it can only notify. Installing into Program Files still uses
 the normal Windows administrator prompt.
 
 The updater never closes OBS. If OBS is running, the same updater displays a
@@ -334,7 +392,8 @@ Retry/Cancel prompt; close OBS and select Retry to continue without relaunching
 the updater. Existing installations older than 0.4.0 need one manual upgrade
 before the updater and notification task are available.
 
-To disable or re-enable daily checks, rerun setup while OBS is closed:
+To turn the daily desktop notification off or on, rerun setup while OBS is
+closed. The check inside OBS has its own setting, described above.
 
     .\install.ps1 -DisableUpdateChecks
     .\install.ps1 -EnableUpdateChecks

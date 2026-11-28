@@ -282,6 +282,8 @@ function controls.export_diagnostics()
     obs.obs_data_set_bool(report, "fallbackActive", controls.fallback_warning ~= nil)
     local _, complete = controls.setup_checks(health)
     obs.obs_data_set_bool(report, "setupComplete", complete)
+    obs.obs_data_set_bool(report, "updateChecks", updates.enabled())
+    obs.obs_data_set_bool(report, "updateAvailable", updates.available())
     for key,value in pairs(health) do
         if type(value) == "boolean" then obs.obs_data_set_bool(report, key, value)
         else obs.obs_data_set_int(report, key, value) end
@@ -319,4 +321,7 @@ function controls.add_maintenance_properties(props)
         local fn = action[3]
         obs.obs_properties_add_button(props, action[1], action[2], function(p) fn(); return controls.refresh(p) end)
     end
+    describe(obs.obs_properties_add_bool(props, "update_checks", "Check for updates once a day"),
+        "Asks GitHub (api.github.com) for the newest release, using Windows' curl.exe. Nothing about your settings, folders, or games is sent.")
+    obs.obs_properties_add_button(props, "check_updates_now", "Check for updates now", function(p) updates.check_now(); return controls.refresh(p) end)
 end
