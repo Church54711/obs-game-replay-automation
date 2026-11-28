@@ -156,6 +156,7 @@ function Remove-Installation {
     }
 }
 
+$registration = 'skipped'
 try {
     $AppDir = Get-AbsolutePath $AppDir
     Assert-ObsClosed
@@ -183,6 +184,10 @@ try {
                 $parameters.OutputRoot = $request.ReplayRoot
             }
             if ($request.EnableUpdateChecks -eq '1') { $parameters.EnableUpdateChecks = $true }
+            if ($request.RegisterScript -ne '1') { $parameters.SkipScriptRegistration = $true }
+            $registrationFile = $ResultFile + '.registration'
+            if (Test-Path -LiteralPath $registrationFile) { Remove-Item -LiteralPath $registrationFile -Force }
+            $parameters.ScriptRegistrationResultFile = $registrationFile
             $state = [ordered]@{
                 schemaVersion = 1; product = $product; obsRoot = $request.ObsRoot
                 scriptsDir = $request.ScriptsDir; obsConfigRoot = $request.ObsConfigRoot
@@ -202,9 +207,13 @@ try {
             [IO.File]::WriteAllText($pendingState, ($state | ConvertTo-Json), $utf8)
             & (Join-Path $payload 'install.ps1') @parameters
             Move-Item -LiteralPath $pendingState -Destination $statePath -Force
+            if (Test-Path -LiteralPath $registrationFile -PathType Leaf) {
+                $registration = [IO.File]::ReadAllText($registrationFile).Trim()
+            }
         }
     }
-    [IO.File]::WriteAllText($ResultFile, 'OK', $utf8)
+    # Setup reads the registration outcome to word its final page.
+    [IO.File]::WriteAllText($ResultFile, ('OK' + "`r`n" + 'ScriptRegistration=' + $registration), $utf8)
     exit 0
 } catch {
     [IO.File]::WriteAllText($ResultFile, $_.Exception.Message, $utf8)

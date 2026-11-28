@@ -44,6 +44,7 @@ Source: "{#PayloadDir}\*"; DestDir: "{app}\payload"; Flags: ignoreversion
 Source: "setup-bridge.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Tasks]
+Name: registerscript; Description: "Load the script in OBS for me (new installations, current scene collection)"
 Name: updatechecks; Description: "Enable daily update notifications"; Flags: unchecked
 
 [Icons]
@@ -60,6 +61,7 @@ var
   ObsPage, ReplayPage: TInputDirWizardPage;
   FinalPage: TOutputMsgWizardPage;
   DeploymentFailure: String;
+  ScriptRegistered: Boolean;
 
 function CleanFolder(Value: String): String;
 begin
@@ -130,16 +132,19 @@ end;
 
 function WriteRequest: String;
 var
-  Body, Checks: String;
+  Body, Checks, Register: String;
 begin
   Checks := '0';
   if WizardIsTaskSelected('updatechecks') then Checks := '1';
+  Register := '0';
+  if WizardIsTaskSelected('registerscript') then Register := '1';
   Result := ExpandConstant('{tmp}\replay-setup-request.txt');
   Body := 'ObsRoot=' + CleanFolder(ObsPage.Values[0]) + #13#10 +
     'ObsConfigRoot=' + CleanFolder(ObsPage.Values[1]) + #13#10 +
     'ScriptsDir=' + ScriptsFolder('') + #13#10 +
     'ReplayRoot=' + CleanFolder(ReplayPage.Values[0]) + #13#10 +
-    'EnableUpdateChecks=' + Checks + #13#10;
+    'EnableUpdateChecks=' + Checks + #13#10 +
+    'RegisterScript=' + Register + #13#10;
   if not SaveStringToFile(Result, UTF8Encode(Body), False) then RaiseException('Cannot write setup request.');
 end;
 
@@ -184,9 +189,12 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Failure: String;
+  Contents: AnsiString;
 begin
   if CurStep = ssPostInstall then begin
     Failure := RunBridge(ExpandConstant('{app}\setup-bridge.ps1'), 'Install', WriteRequest);
+    if (Failure = '') and LoadStringFromFile(ExpandConstant('{tmp}\replay-setup-result.txt'), Contents) then
+      ScriptRegistered := Pos('ScriptRegistration=registered', Contents) > 0;
     if Failure <> '' then begin
       { Inno catches ssPostInstall exceptions and can still return zero. Keep
         failure explicitly for the exit status and the final wizard page. }
@@ -208,11 +216,18 @@ begin
     WizardForm.FinishedLabel.Caption := DeploymentFailure + #13#10#13#10 +
       'Correct the problem and run Setup again. You can remove the setup files through Windows Installed Apps.';
   end;
-  if CurPageID = FinalPage.ID then FinalPage.MsgLabel.Caption :=
+  if (CurPageID = FinalPage.ID) and ScriptRegistered then begin
+    FinalPage.Caption := 'Open OBS to finish';
+    FinalPage.Description := 'The script was added to your current OBS scene collection.';
+    FinalPage.MsgLabel.Caption :=
+      'Open OBS, then Tools > Scripts > game-replay-auto.lua. The Setup checklist at the top shows anything ' +
+      'left to do, such as adding the capture sources or turning on the replay buffer. Each step has a button.' + #13#10#13#10 +
+      'Your clips, configuration, and recovery backups are retained if you uninstall.';
+  end else if CurPageID = FinalPage.ID then FinalPage.MsgLabel.Caption :=
     'In OBS, open Tools > Scripts, click +, and select:' + #13#10#13#10 +
     ScriptsFolder('') + '\game-replay-auto.lua' + #13#10#13#10 +
     'If this script is already listed, no additional copy is needed.' + #13#10#13#10 +
-    'Create Game Capture and Application Audio Capture sources as described in the Start Menu setup instructions. ' +
+    'Then follow the Setup checklist at the top of the script''s settings. It can add the capture sources for you. ' +
     'Your clips, configuration, and recovery backups are retained if you uninstall.';
 end;
 

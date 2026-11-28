@@ -71,12 +71,37 @@ local function fixture_tick()
         end
         -- Exercise actual properties, editor callbacks, and serialized settings.
         local props = script_properties()
-        assert(obs.obs_properties_get(props, "automation_status"), "Status property missing")
+        local status_prop = obs.obs_properties_get(props, "automation_status")
+        assert(status_prop, "Status property missing from its group")
+        for _, name in ipairs({"setup_status", "check_setup", "output_root", "editor_saved", "match_priority", "excluded_exes", "diagnostics"}) do
+            assert(obs.obs_properties_get(props, name), "Grouped property missing: " .. name)
+        end
+        -- A button in the Setup group must receive the top-level properties,
+        -- so its refresh can update the Status group's text.
+        assert(obs.obs_property_button_clicked(obs.obs_properties_get(props, "check_setup"), nil) ~= nil)
+        assert(controls.notice ~= "" and obs.obs_property_description(status_prop):find(controls.notice, 1, true),
+            "Grouped button callback did not refresh the Status group")
+        local show = obs.obs_properties_get(props, "show_advanced")
+        obs.obs_data_set_bool(controls.settings, "show_advanced", true)
+        obs.obs_property_modified(show, controls.settings)
+        assert(obs.obs_property_visible(obs.obs_properties_get(props, "group_advanced")), "Advanced group did not appear")
+        obs.obs_data_set_bool(controls.settings, "show_advanced", false)
+        obs.obs_properties_apply_settings(props, controls.settings)
+        assert(not obs.obs_property_visible(obs.obs_properties_get(props, "group_advanced")), "Advanced group did not hide on reload")
         controls.refresh(props)
         controls.use_current()
         obs.obs_data_set_string(controls.settings, "editor_folder", "Compatibility Fixture")
         obs.obs_data_set_int(controls.settings, "editor_seconds", 3)
         controls.apply_editor(false)
+        controls.refresh(props)
+        local saved_rules = obs.obs_properties_get(props, "editor_saved")
+        assert(obs.obs_property_list_item_count(saved_rules) == 2, "Saved rule missing from the editor list")
+        obs.obs_data_set_string(controls.settings, "editor_folder", "Unapplied Edit")
+        obs.obs_properties_apply_settings(props, controls.settings)
+        assert(obs.obs_data_get_string(controls.settings, "editor_folder") == "Unapplied Edit", "Dialog reload discarded an unapplied edit")
+        controls.editor_loaded_key = nil -- a freshly opened dialog with a saved selection
+        obs.obs_properties_apply_settings(props, controls.settings)
+        assert(obs.obs_data_get_string(controls.settings, "editor_folder") == "Compatibility Fixture", "Selecting a saved rule did not load it")
         script_save(controls.settings)
         local restored = obs.obs_data_create_from_json(obs.obs_data_get_json(controls.settings))
         script_defaults(restored)

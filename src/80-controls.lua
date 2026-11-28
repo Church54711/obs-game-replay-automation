@@ -118,9 +118,99 @@ end
 function controls.refresh(props)
 	local property = obs.obs_properties_get(props, "automation_status")
 	if property then obs.obs_property_set_description(property, controls.status_text()) end
-    local setup = obs.obs_properties_get(props, "setup_status")
-    if setup then obs.obs_property_set_description(setup, controls.setup_text()) end
+	local setup = obs.obs_properties_get(props, "setup_status")
+	if setup then
+		obs.obs_property_set_description(setup, controls.setup_text())
+		controls.update_setup_visibility(props)
+	end
+	controls.update_status_visibility(props)
+	local saved = obs.obs_properties_get(props, "editor_saved")
+	if saved then controls.fill_saved_rules(saved) end
 	return true
+end
+function controls.update_status_visibility(props)
+	local pause, resume = obs.obs_properties_get(props, "pause"), obs.obs_properties_get(props, "resume")
+	local has_ignores = next(controls.ignored) ~= nil or replay_state.paused_process ~= nil
+	if pause then obs.obs_property_set_visible(pause, not controls.paused) end
+	if resume then obs.obs_property_set_visible(resume, controls.paused or has_ignores) end
+end
+
+-- Editor rules are stored as one line per match in ui_game_overrides:
+--   game.exe|optional title=folder=Name;replay_seconds=120;fullscreen_only=true;enabled=true
+-- Omitted folder/length values fall back to automatic naming and the default.
+function controls.rule_key(exe, title)
+	return exe .. ((title or "") ~= "" and ("|" .. title) or "")
+end
+function controls.find_editor_rule(key)
+	for _, rule in ipairs(controls.overrides) do
+		if controls.rule_key(rule.exe, rule.title) == key then return rule end
+	end
+	return nil
+end
+function controls.write_editor_rule(exe, title, rule, remove)
+	local settings = controls.settings
+	local key = controls.rule_key(exe, title)
+	local lines = {}
+	for line in (obs.obs_data_get_string(settings, "ui_game_overrides") .. "\n"):gmatch("([^\n]*)\n") do
+		local existing = line:match("^([^=]+)=")
+		if existing and trim(existing):lower() ~= key then lines[#lines + 1] = line end
+	end
+	if not remove then
+		local parts = {}
+		local folder = safe_folder_name(rule.folder or "")
+		if folder ~= "" then parts[#parts + 1] = "folder=" .. folder end
+		if (rule.replay_seconds or 0) > 0 then parts[#parts + 1] = "replay_seconds=" .. rule.replay_seconds end
+		if rule.fullscreen_only ~= nil then parts[#parts + 1] = "fullscreen_only=" .. tostring(rule.fullscreen_only) end
+		parts[#parts + 1] = "enabled=" .. tostring(rule.enabled ~= false)
+		-- Put specific rules before executable-wide rules. A title match is
+		-- especially useful when different games share javaw.exe.
+		table.insert(lines, title ~= "" and 1 or (#lines + 1), key .. "=" .. table.concat(parts, ";"))
+	end
+	local raw = table.concat(lines, "\n")
+	obs.obs_data_set_string(settings, "ui_game_overrides", raw)
+	if not user_store.disabled and not user_store.save(settings) then
+		controls.notice = user_store.error or "Game settings could not be saved"; return false
+	end
+	controls.overrides = parse_game_overrides(raw)
+	configuration_revision = configuration_revision + 1
+	return true
+end
+
+function controls.select_saved_rule(settings, key)
+	controls.editor_loaded_key = key
+	obs.obs_data_set_string(settings, "editor_saved", key)
+end
+function controls.load_rule(settings, key)
+	local rule = controls.find_editor_rule(key)
+	if not rule then return false end
+	obs.obs_data_set_string(settings, "editor_exe", rule.exe)
+	obs.obs_data_set_string(settings, "editor_title", rule.title or "")
+	obs.obs_data_set_string(settings, "editor_folder", rule.folder or "")
+	obs.obs_data_set_int(settings, "editor_seconds", rule.replay_seconds or 0)
+	local require_fullscreen = rule.fullscreen_only
+	if require_fullscreen == nil then require_fullscreen = fullscreen_only end
+	obs.obs_data_set_bool(settings, "editor_fullscreen", require_fullscreen)
+	obs.obs_data_set_bool(settings, "editor_enabled", rule.enabled ~= false)
+	return true
+end
+-- OBS also calls modified callbacks when the dialog opens or refreshes. Only a
+-- new selection loads a rule, so unapplied edits are not overwritten.
+function controls.on_saved_selected(props, property, settings)
+	local key = obs.obs_data_get_string(settings, "editor_saved")
+	if key == controls.editor_loaded_key then return false end
+	controls.editor_loaded_key = key
+	if key ~= "" then controls.load_rule(settings, key) end
+	return true
+end
+function controls.fill_saved_rules(property)
+	obs.obs_property_list_clear(property)
+	obs.obs_property_list_add_string(property, "New rule (or click Use current game)", "")
+	for _, rule in ipairs(controls.overrides) do
+		local label = rule.exe .. (rule.title ~= "" and (' (title contains "' .. rule.title .. '")') or "")
+		if rule.enabled == false then label = label .. " - never captured"
+		elseif rule.folder then label = label .. " -> " .. rule.folder end
+		obs.obs_property_list_add_string(property, label, controls.rule_key(rule.exe, rule.title))
+	end
 end
 
 function controls.use_current()
@@ -128,14 +218,17 @@ function controls.use_current()
 	local info = active_game_pid and controls.active_info or controls.last_detected
 	if not info then controls.notice = "Focus a game first, then return to Scripts"; return true end
 	local rule = find_game_override(info) or {}
+	local title = rule.title or ((info.exe == "javaw.exe" or info.exe == "java.exe") and info.title or "")
 	obs.obs_data_set_string(controls.settings, "editor_exe", info.exe)
-	obs.obs_data_set_string(controls.settings, "editor_title", rule.title or ((info.exe == "javaw.exe" or info.exe == "java.exe") and info.title or ""))
+	obs.obs_data_set_string(controls.settings, "editor_title", title)
 	obs.obs_data_set_string(controls.settings, "editor_folder", resolve_game_name(info, rule))
-	obs.obs_data_set_int(controls.settings, "editor_seconds", rule.replay_seconds or replay_seconds or 120)
+	obs.obs_data_set_int(controls.settings, "editor_seconds", rule.replay_seconds or 0)
 	local require_fullscreen = rule.fullscreen_only
 	if require_fullscreen == nil then require_fullscreen = fullscreen_only end
 	obs.obs_data_set_bool(controls.settings, "editor_fullscreen", require_fullscreen)
 	obs.obs_data_set_bool(controls.settings, "editor_enabled", rule.enabled ~= false)
+	local key = controls.rule_key(info.exe:lower(), trim(title):lower())
+	controls.select_saved_rule(controls.settings, controls.find_editor_rule(key) and key or "")
 	return true
 end
 
@@ -149,61 +242,153 @@ function controls.apply_editor(remove)
 	if not exe:match("^[%w_ .%-]+%.exe$") or title:find("[\r\n|=;]") then
 		controls.notice = "Enter an executable name (game.exe) and a title without |, =, ; or newlines"; return true
 	end
-	if not remove and (folder == "" or folder:find("[\r\n;=]") or seconds < 1 or seconds > 86400) then
-		controls.notice = "Enter a folder name and a replay length from 1 to 86400 seconds"; return true
+	if not remove and (folder:find("[\r\n;=]") or seconds < 0 or seconds > 86400) then
+		controls.notice = "Use a folder name without ; or = and a replay length from 0 to 86400 seconds"; return true
 	end
-	local key = exe .. (title ~= "" and ("|" .. title) or "")
-	local lines = {}
-	for line in (obs.obs_data_get_string(settings, "ui_game_overrides") .. "\n"):gmatch("([^\n]*)\n") do
-		local existing = line:match("^([^=]+)=")
-		if existing and trim(existing):lower() ~= key then lines[#lines + 1] = line end
-	end
-	if not remove then
-		-- Put specific rules before executable-wide rules. A title match is
-		-- especially useful when different games share javaw.exe.
-		local line = key .. "=folder=" .. safe_folder_name(folder) .. ";replay_seconds=" .. seconds
-			.. ";fullscreen_only=" .. tostring(obs.obs_data_get_bool(settings, "editor_fullscreen"))
-			.. ";enabled=" .. tostring(obs.obs_data_get_bool(settings, "editor_enabled"))
-		table.insert(lines, title ~= "" and 1 or (#lines + 1), line)
-	end
-	local raw = table.concat(lines, "\n")
-	obs.obs_data_set_string(settings, "ui_game_overrides", raw)
-    if not user_store.disabled and not user_store.save(settings) then
-        controls.notice = user_store.error or "Game settings could not be saved"; return true
-    end
-	controls.overrides = parse_game_overrides(raw)
-	configuration_revision = configuration_revision + 1
+	local key = controls.rule_key(exe, title)
+	if not controls.write_editor_rule(exe, title, {folder = folder, replay_seconds = seconds,
+		fullscreen_only = obs.obs_data_get_bool(settings, "editor_fullscreen"),
+		enabled = obs.obs_data_get_bool(settings, "editor_enabled")}, remove) then return true end
+	controls.select_saved_rule(settings, remove and "" or key)
 	controls.notice = remove and "Editor rule removed; advanced rules apply again" or ("Saved settings for " .. key)
 	return true
 end
 
-function controls.add_properties(props)
-    controls.add_setup_properties(props)
-	obs.obs_properties_add_text(props, "automation_status", controls.status_text(), obs.OBS_TEXT_INFO)
-	obs.obs_properties_add_button(props, "refresh_status", "Refresh status", controls.refresh)
-    obs.obs_properties_add_text(props, "settings_location", "Preferences: " .. (user_store.path or "initializing"), obs.OBS_TEXT_INFO)
-    obs.obs_properties_add_path(props, "settings_transfer_path", "Settings import/export file", obs.OBS_PATH_FILE_SAVE, "JSON (*.json)", nil)
-    obs.obs_properties_add_button(props, "export_settings", "Export settings", function(p) user_store.transfer(false); return controls.refresh(p) end)
-    obs.obs_properties_add_button(props, "import_settings", "Import settings (backs up current file)", function(p) user_store.transfer(true); return controls.refresh(p) end)
-    obs.obs_properties_add_int(props, "default_replay_seconds", "Replay length (seconds; 0 uses OBS profile)", 0, 86400, 1)
-    obs.obs_properties_add_text(props, "game_overrides", "Advanced per-game rules", obs.OBS_TEXT_MULTILINE)
-	for _, action in ipairs({{"pause", "Pause automation", controls.pause}, {"resume", "Resume / clear session ignores", controls.resume},
-		{"ignore", "Ignore current game for this session", controls.ignore}, {"save", "Save replay now", controls.save_replay},
-		{"open", "Open last saved clip", controls.open_last}}) do
+-- A permanent opt-out for the app that triggered automation by mistake. It is
+-- an executable-wide editor rule, so it outranks default exclusions and can be
+-- undone in the per-game editor like any other rule.
+function controls.never_capture()
+	if not controls.settings then return false end
+	local info = active_game_pid and controls.active_info or controls.last_detected
+	if not info then controls.notice = "No game detected yet"; return true end
+	local exe = info.exe:lower()
+	local existing = controls.find_editor_rule(exe) or {}
+	if not controls.write_editor_rule(exe, "", {folder = existing.folder, replay_seconds = existing.replay_seconds,
+		fullscreen_only = existing.fullscreen_only, enabled = false}) then return true end
+	if active_game_pid and controls.active_info == info then deactivate_active_game() end
+	if controls.last_detected == info then controls.last_detected = nil end
+	controls.select_saved_rule(controls.settings, "")
+	local rule = find_game_override(info)
+	if rule and rule.enabled ~= false then
+		controls.notice = "Saved, but a title-specific rule still allows " .. exe .. ". Edit it under Per-game settings."
+	else
+		controls.notice = "Never capturing " .. exe .. ". To undo, select it under Per-game settings, tick Allow this game, and click Apply."
+	end
+	controls.message = "Excluded: " .. exe
+	return true
+end
+
+local function add_group(props, name, title)
+	local content = obs.obs_properties_create()
+	obs.obs_properties_add_group(props, name, title, obs.OBS_GROUP_NORMAL, content)
+	return content
+end
+local function add_buttons(props, actions)
+	for _, action in ipairs(actions) do
 		local fn = action[3]
 		obs.obs_properties_add_button(props, action[1], action[2], function(p) fn(); return controls.refresh(p) end)
 	end
-	obs.obs_properties_add_bool(props, "save_sound", "Play a sound after a confirmed replay save")
-	obs.obs_properties_add_int(props, "low_space_gib", "Warn below free space (GiB; 0 disables warning)", 0, 10000, 1)
-	obs.obs_properties_add_path(props, "fallback_root", "Optional fallback replay folder (blank disables)", obs.OBS_PATH_DIRECTORY, "", nil)
-	obs.obs_properties_add_text(props, "editor_help", "Per-game editor (takes priority over matching sidecar values). Focus a game, return here, then choose Use current game. Changes take effect only with Apply.", obs.OBS_TEXT_INFO)
-	obs.obs_properties_add_button(props, "use_current", "Use current game", controls.use_current)
-	obs.obs_properties_add_text(props, "editor_exe", "Executable", obs.OBS_TEXT_DEFAULT)
-	obs.obs_properties_add_text(props, "editor_title", "Optional title contains (for shared executables)", obs.OBS_TEXT_DEFAULT)
-	obs.obs_properties_add_text(props, "editor_folder", "Game folder name", obs.OBS_TEXT_DEFAULT)
-	obs.obs_properties_add_int(props, "editor_seconds", "Replay length (seconds)", 1, 86400, 1)
-	obs.obs_properties_add_bool(props, "editor_fullscreen", "Require fullscreen for this game")
-	obs.obs_properties_add_bool(props, "editor_enabled", "Allow this game (overrides exclusions)")
-	obs.obs_properties_add_button(props, "apply_game", "Apply game settings", function(p) controls.apply_editor(false); return controls.refresh(p) end)
-	obs.obs_properties_add_button(props, "remove_game", "Remove this editor rule", function(p) controls.apply_editor(true); return controls.refresh(p) end)
+end
+local function describe(property, text)
+	if property then obs.obs_property_set_long_description(property, text) end
+	return property
+end
+function controls.add_source_list(props, key, label, source_id)
+	local list = obs.obs_properties_add_list(props, key, label, obs.OBS_COMBO_TYPE_EDITABLE, obs.OBS_COMBO_FORMAT_STRING)
+	local sources = obs.obs_enum_sources()
+	if sources ~= nil then
+		for _, source in ipairs(sources) do
+			if (obs.obs_source_get_unversioned_id(source) or "") == source_id then
+				local name = obs.obs_source_get_name(source)
+				obs.obs_property_list_add_string(list, name, name)
+			end
+		end
+		obs.source_list_release(sources)
+	end
+	return list
+end
+function controls.toggle_advanced(props, property, settings)
+	local group = obs.obs_properties_get(props, "group_advanced")
+	if group then obs.obs_property_set_visible(group, obs.obs_data_get_bool(settings, "show_advanced")) end
+	return true
+end
+
+-- Layout: what users need first (setup, status, basics) at the top; tuning and
+-- free-form rules behind "Show advanced settings".
+function controls.add_properties(props)
+	controls.add_setup_properties(add_group(props, "group_setup", "Setup"))
+
+	local status = add_group(props, "group_status", "Status")
+	obs.obs_properties_add_text(status, "automation_status", controls.status_text(), obs.OBS_TEXT_INFO)
+	add_buttons(status, {
+		{"refresh_status", "Refresh status", function() end},
+		{"save", "Save replay now", controls.save_replay},
+		{"open", "Open last saved clip", controls.open_last},
+		{"pause", "Pause automation", controls.pause},
+		{"resume", "Resume / clear session ignores", controls.resume},
+		{"ignore", "Ignore current game for this session", controls.ignore},
+		{"never_capture", "Never capture current app", controls.never_capture},
+	})
+	controls.update_status_visibility(status)
+
+	local basics = add_group(props, "group_basics", "Basics")
+	obs.obs_properties_add_path(basics, "output_root", "Clip folder", obs.OBS_PATH_DIRECTORY, "", default_output_root)
+	controls.add_source_list(basics, "game_capture_source", "Game Capture source", "game_capture")
+	controls.add_source_list(basics, "game_audio_source", "Application Audio Capture source", "wasapi_process_output_capture")
+	obs.obs_properties_add_int(basics, "default_replay_seconds", "Replay length (seconds; 0 uses the OBS profile)", 0, 86400, 1)
+	describe(obs.obs_properties_add_bool(basics, "fullscreen_only", "Only activate for fullscreen games"),
+		"Borderless fullscreen counts. Turn this off, or add a per-game rule, for games you play in a window.")
+	obs.obs_properties_add_bool(basics, "save_sound", "Play a sound when a replay is saved")
+
+	local games = add_group(props, "group_games", "Per-game settings")
+	obs.obs_properties_add_text(games, "editor_help", "Pick a saved rule, or focus a game and click Use current game. Changes take effect when you click Apply.", obs.OBS_TEXT_INFO)
+	local saved = obs.obs_properties_add_list(games, "editor_saved", "Saved game rules", obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_STRING)
+	controls.fill_saved_rules(saved)
+	obs.obs_property_set_modified_callback(saved, controls.on_saved_selected)
+	obs.obs_properties_add_button(games, "use_current", "Use current game", function(p) controls.use_current(); return controls.refresh(p) end)
+	obs.obs_properties_add_text(games, "editor_exe", "Executable", obs.OBS_TEXT_DEFAULT)
+	describe(obs.obs_properties_add_text(games, "editor_title", "Window title contains (optional)", obs.OBS_TEXT_DEFAULT),
+		"Use this to tell apart games that share an executable, such as javaw.exe.")
+	obs.obs_properties_add_text(games, "editor_folder", "Folder name (blank names it automatically)", obs.OBS_TEXT_DEFAULT)
+	obs.obs_properties_add_int(games, "editor_seconds", "Replay length (seconds; 0 uses the default)", 0, 86400, 1)
+	obs.obs_properties_add_bool(games, "editor_fullscreen", "Require fullscreen for this game")
+	obs.obs_properties_add_bool(games, "editor_enabled", "Allow this game (overrides ignored apps)")
+	add_buttons(games, {
+		{"apply_game", "Apply game settings", function() controls.apply_editor(false) end},
+		{"remove_game", "Remove this rule", function() controls.apply_editor(true) end},
+	})
+
+	local show = obs.obs_properties_add_bool(props, "show_advanced", "Show advanced settings")
+	obs.obs_property_set_modified_callback(show, controls.toggle_advanced)
+	local advanced_group_props = obs.obs_properties_create()
+	local advanced_group = obs.obs_properties_add_group(props, "group_advanced", "Advanced", obs.OBS_GROUP_NORMAL, advanced_group_props)
+	local advanced = advanced_group_props
+	describe(obs.obs_properties_add_int(advanced, "fullscreen_min_coverage_percent", "Fullscreen monitor coverage (%)", 1, 100, 1),
+		"How much of the monitor a window must cover to count as fullscreen. Lower to 95 if a borderless game barely misses.")
+	describe(obs.obs_properties_add_int(advanced, "minimum_window_area_percent", "Minimum window size (% of monitor)", 0, 100, 1),
+		"Windows smaller than this are never treated as games, even with fullscreen-only turned off.")
+	describe(obs.obs_properties_add_int(advanced, "stable_poll_count", "Checks before switching games", 1, 10, 1),
+		"A new window must stay in front for this many checks before capture moves to it.")
+	obs.obs_properties_add_int(advanced, "poll_interval_ms", "Check interval (ms)", 500, 10000, 100)
+	local priority = describe(obs.obs_properties_add_list(advanced, "match_priority", "Window match priority", obs.OBS_COMBO_TYPE_LIST, obs.OBS_COMBO_FORMAT_INT),
+		"How Game Capture finds the game again when its window title changes.")
+	obs.obs_property_list_add_int(priority, "Match title, otherwise find window of same executable", 2)
+	obs.obs_property_list_add_int(priority, "Match title, otherwise find window of same type", 1)
+	obs.obs_property_list_add_int(priority, "Window title must match", 0)
+	obs.obs_properties_add_bool(advanced, "start_replay_buffer", "Start the replay buffer when a game is detected")
+	obs.obs_properties_add_bool(advanced, "restart_replay_buffer_on_game_change", "Restart the replay buffer when switching games")
+	obs.obs_properties_add_bool(advanced, "stop_replay_buffer_when_game_exits", "Stop the replay buffer when the game exits")
+	obs.obs_properties_add_int(advanced, "game_exit_stop_delay_seconds", "Wait after the game exits (seconds)", 0, 3600, 1)
+	obs.obs_properties_add_int(advanced, "low_space_gib", "Warn below free space (GiB; 0 turns the warning off)", 0, 10000, 1)
+	describe(obs.obs_properties_add_path(advanced, "fallback_root", "Fallback clip folder (optional)", obs.OBS_PATH_DIRECTORY, "", nil),
+		"Used only while the clip folder is unavailable, for example when its drive is disconnected. The folder must already exist.")
+	describe(obs.obs_properties_add_text(advanced, "game_rules", "Game folder names (game.exe|optional title=Folder Name)", obs.OBS_TEXT_MULTILINE),
+		"One rule per line. The per-game editor above is easier for most changes.")
+	describe(obs.obs_properties_add_text(advanced, "game_overrides", "Advanced per-game rules (game.exe=key=value;...)", obs.OBS_TEXT_MULTILINE),
+		"For options the editor does not show, such as anti_cheat_hook=true or root_folder=D:\\Clips. Editor rules take priority.")
+	describe(obs.obs_properties_add_text(advanced, "excluded_exes", "Ignored apps (one executable per line)", obs.OBS_TEXT_MULTILINE),
+		"These apps never trigger automation. Copy the exact name from the OBS log, for example mpc-hc64.exe.")
+	obs.obs_property_set_visible(advanced_group, controls.settings ~= nil and obs.obs_data_get_bool(controls.settings, "show_advanced"))
+
+	controls.add_maintenance_properties(add_group(props, "group_maintenance", "Settings and diagnostics"))
 end

@@ -1,6 +1,6 @@
 {
   "name": "obs-game-replay-automation",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "type": "obs-lua-script",
   "license": "0BSD",
   "entry": "game-replay-auto.lua",
@@ -8,9 +8,9 @@
   "platform": "windows",
   "obsScriptEngine": "LuaJIT",
   "description": "Targets the active fullscreen game and routes saved replays into per-game folders without creating empty folders during detection.",
-  "testedWithObs": "33.0.1",
+  "testedWithObs": "33.0.3",
   "compatibility": {
-    "runtimeTestedVersions": ["32.2.2", "33.0.1"],
+    "runtimeTestedVersions": ["32.2.2", "33.0.3"],
     "outputModes": ["Simple", "Advanced"],
     "scope": "Synthetic x264 replay, source settings, per-game/date routing and cleanup; game injection and application audio require separate acceptance"
   },

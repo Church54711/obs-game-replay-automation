@@ -54,6 +54,7 @@ try {
     $scenePath = Join-Path $scenes 'Test.json'
     $sceneText = '{"sources":[{"name":"Game Capture","id":"game_capture","settings":{"anti_cheat_hook":true,"window":"old"}},{"name":"Unrelated","id":"color_source","settings":{"color":12345}}],"modules":{"scripts-tool":[{"path":"C:/other/script.lua","settings":{"value":12}}]}}'
     [IO.File]::WriteAllText($scenePath, $sceneText, $utf8)
+    [IO.File]::WriteAllText((Join-Path $configDirectory 'user.ini'), "[Basic]`r`nSceneCollection=Test`r`nSceneCollectionFile=Test.json`r`n", $utf8)
     Invoke-Setup 'fresh-install'
     Assert-True (Test-Path -LiteralPath $uninstaller) 'Setup did not create an uninstaller.'
     $setupSignature = Get-AuthenticodeSignature -LiteralPath $SetupPath
@@ -68,13 +69,16 @@ try {
     Assert-True ([IO.File]::ReadAllText($configPath).Contains('root_folder=' + $replayDirectory)) 'Unicode replay folder did not survive the setup bridge.'
     $scene = [IO.File]::ReadAllText($scenePath) | ConvertFrom-Json
     Assert-True (-not $scene.sources[0].settings.anti_cheat_hook) 'Setup did not apply safe capture defaults.'
-    Write-Host 'PASS fresh executable install, Unicode path, inventory, and Installed Apps registration'
+    $scriptPath = Join-Path $scriptsDirectory 'game-replay-auto.lua'
+    $registered = @($scene.modules.'scripts-tool' | Where-Object { $_.path -eq $scriptPath.Replace('\', '/') })
+    Assert-True ($registered.Count -eq 1 -and @($scene.modules.'scripts-tool').Count -eq 2) 'Setup did not load the script once in the current scene collection.'
+    Write-Host 'PASS fresh executable install, Unicode path, inventory, script registration, and Installed Apps registration'
 
     # User settings must survive upgrades byte-for-byte; all unrelated OBS
     # content and a saved replay must also survive uninstall.
     [IO.File]::AppendAllText($configPath, "`r`n# User customized this installation.`r`n", $utf8)
-    $scriptPath = Join-Path $scriptsDirectory 'game-replay-auto.lua'
-    $scene.modules.'scripts-tool' += [pscustomobject]@{ path = $scriptPath.Replace('\', '/'); settings = @{ ui_game_overrides = 'game.exe=replay_seconds=120'; hotkeys = @(1, 2, 3) } }
+    # Simulate settings OBS saved for the registered script.
+    $registered[0].settings = [pscustomobject]@{ ui_game_overrides = 'game.exe=replay_seconds=120'; hotkeys = @(1, 2, 3) }
     [IO.File]::WriteAllText($scenePath, ($scene | ConvertTo-Json -Depth 100), $utf8)
     $configHash = (Get-FileHash -LiteralPath $configPath).Hash
     $sceneHash = (Get-FileHash -LiteralPath $scenePath).Hash

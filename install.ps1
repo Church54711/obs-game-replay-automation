@@ -6,8 +6,9 @@ Installs OBS Game Replay Automation into an installed copy of OBS Studio.
 Detects the standard Windows OBS Studio installation, installs the Lua script
 and sidecar config, installs the release updater, prompts for the replay output
 folder, and migrates the configured Game Capture source to the safe direct-hook
-default while OBS is closed. Existing config settings are preserved during
-upgrades unless -OverwriteConfig is supplied.
+default while OBS is closed. A fresh install also adds the script to the current
+OBS scene collection unless -SkipScriptRegistration is supplied. Existing
+config settings are preserved during upgrades unless -OverwriteConfig is supplied.
 #>
 
 #Requires -Version 5.1
@@ -24,7 +25,9 @@ param(
     [switch]$EnableUpdateChecks,
     [switch]$DisableUpdateChecks,
     [switch]$NoStartMenuShortcut,
-    [switch]$NonInteractive
+    [switch]$NonInteractive,
+    [switch]$SkipScriptRegistration,
+    [string]$ScriptRegistrationResultFile
 )
 
 # A child Windows PowerShell process may inherit PowerShell 7's module paths
@@ -533,6 +536,88 @@ function Set-SafeGameCaptureHookDefaults {
     }
 }
 
+function Get-CurrentSceneCollectionPath {
+    param([Parameter(Mandatory = $true)][string]$ConfigRoot)
+
+    # OBS 31+ records the active collection in user.ini as "Name.json";
+    # older builds used global.ini and stored the name without an extension.
+    foreach ($iniName in @('user.ini', 'global.ini')) {
+        $iniPath = Join-Path $ConfigRoot $iniName
+        if (-not (Test-Path -LiteralPath $iniPath -PathType Leaf)) { continue }
+        $section = ''
+        foreach ($line in [System.IO.File]::ReadAllLines($iniPath)) {
+            $trimmed = $line.Trim().TrimStart([char]0xFEFF)
+            if ($trimmed -match '^\[(.+)\]$') { $section = $matches[1]; continue }
+            if ($section -ne 'Basic' -or $trimmed -notmatch '^SceneCollectionFile=(.+)$') { continue }
+            $fileName = $matches[1].Trim()
+            if ($fileName -notmatch '(?i)\.json$') { $fileName += '.json' }
+            if ($fileName -match '[\\/:]' -or $fileName.StartsWith('.')) { return $null }
+            $path = Join-Path (Join-Path $ConfigRoot 'basic\scenes') $fileName
+            if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
+            return $null
+        }
+    }
+    return $null
+}
+
+function Register-ObsScript {
+    param(
+        [Parameter(Mandatory = $true)][string]$ConfigRoot,
+        [Parameter(Mandatory = $true)][string]$ScriptPath
+    )
+
+    # Adds this script to the current scene collection's Tools > Scripts list,
+    # exactly as OBS saves it. Never adds a second copy of the automation.
+    $result = [pscustomobject]@{ Status = 'no-collection'; ScenePath = $null; OtherPath = $null; BackupPath = $null }
+    $scenePath = Get-CurrentSceneCollectionPath -ConfigRoot $ConfigRoot
+    if ($null -eq $scenePath) { return $result }
+    $result.ScenePath = $scenePath
+    try {
+        $collection = [System.IO.File]::ReadAllText($scenePath) | ConvertFrom-Json
+    } catch {
+        Write-Warning "Could not read the current OBS scene collection '$scenePath'; add the script in Tools > Scripts instead."
+        $result.Status = 'unreadable'
+        return $result
+    }
+    if ($null -eq $collection) { $result.Status = 'unreadable'; return $result }
+    $modules = Get-OptionalPropertyValue -InputObject $collection -Name 'modules'
+    if ($null -eq $modules) {
+        $modules = [pscustomobject]@{}
+        $collection | Add-Member -MemberType NoteProperty -Name 'modules' -Value $modules -Force
+    }
+    $entries = @(Get-OptionalPropertyValue -InputObject $modules -Name 'scripts-tool' | Where-Object { $null -ne $_ })
+    foreach ($entry in $entries) {
+        $path = [string](Get-OptionalPropertyValue -InputObject $entry -Name 'path')
+        if ([string]::IsNullOrWhiteSpace($path)) { continue }
+        $normalized = $path
+        try { $normalized = [System.IO.Path]::GetFullPath($path) } catch { }
+        if ($normalized -ieq $ScriptPath) { $result.Status = 'already'; return $result }
+        if ([System.IO.Path]::GetFileName($normalized) -ieq 'game-replay-auto.lua') {
+            $result.Status = 'other-copy'
+            $result.OtherPath = $path
+            return $result
+        }
+    }
+    $entries += [pscustomobject]@{ path = $ScriptPath.Replace('\', '/'); settings = [pscustomobject]@{} }
+    $modules | Add-Member -MemberType NoteProperty -Name 'scripts-tool' -Value $entries -Force
+
+    $result.BackupPath = New-ConfigBackup -ConfigPath $scenePath
+    try {
+        [System.IO.File]::WriteAllText($scenePath, ($collection | ConvertTo-Json -Depth 100) + [Environment]::NewLine,
+            [System.Text.UTF8Encoding]::new($false))
+        $verified = [System.IO.File]::ReadAllText($scenePath) | ConvertFrom-Json
+        $registered = @($verified.modules.'scripts-tool' | Where-Object {
+            $null -ne $_ -and [string](Get-OptionalPropertyValue -InputObject $_ -Name 'path') -eq $ScriptPath.Replace('\', '/')
+        })
+        if ($registered.Count -ne 1) { throw 'The written scene collection does not list the script exactly once.' }
+    } catch {
+        Copy-Item -LiteralPath $result.BackupPath -Destination $scenePath -Force
+        throw "Could not add the script to OBS scene collection '$scenePath'; the backup was restored. $($_.Exception.Message)"
+    }
+    $result.Status = 'registered'
+    return $result
+}
+
 function Copy-FileUnlessSamePath {
     param(
         [Parameter(Mandatory = $true)]
@@ -917,6 +1002,12 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($gameCaptureSourceName)) {
         $sceneMigration = Set-SafeGameCaptureHookDefaults -ConfigRoot $resolvedObsConfigRoot -GameCaptureSourceName $gameCaptureSourceName
     }
+    # Fresh installs load the script for the user. Upgrades never re-add a
+    # script the user removed. Scene files are covered by the rollback above.
+    $scriptRegistration = [pscustomobject]@{ Status = 'skipped'; ScenePath = $null; OtherPath = $null; BackupPath = $null }
+    if (-not $configExisted -and -not $SkipScriptRegistration) {
+        $scriptRegistration = Register-ObsScript -ConfigRoot $resolvedObsConfigRoot -ScriptPath $scriptTarget
+    }
     foreach ($file in $managerFiles) { Copy-FileUnlessSamePath -Source $file.Source -Destination $file.Target }
     $installation = [ordered]@{
         schemaVersion = 1; product = 'obs-game-replay-automation'; version = $sourceVersion
@@ -1016,8 +1107,30 @@ if ($sceneMigration.FilesUpdated -gt 0) {
 } else {
     Write-Host "  Scene files:   no migration needed"
 }
+if (-not [string]::IsNullOrWhiteSpace($ScriptRegistrationResultFile)) {
+    [System.IO.File]::WriteAllText($ScriptRegistrationResultFile, $scriptRegistration.Status, [System.Text.UTF8Encoding]::new($false))
+}
 Write-Host ""
-Write-Host "Final OBS step:"
-Write-Host "  1. Open Tools > Scripts."
-Write-Host "  2. Remove any older duplicate copy of game-replay-auto.lua."
-Write-Host "  3. Click + and select: $scriptTarget"
+switch ($scriptRegistration.Status) {
+    'registered' {
+        Write-Host "  OBS script:    added to scene collection '$([System.IO.Path]::GetFileNameWithoutExtension($scriptRegistration.ScenePath))'"
+        Write-Host "  Scene backup:  $($scriptRegistration.BackupPath)"
+        Write-Host ""
+        Write-Host "Next: open OBS, then Tools > Scripts > game-replay-auto.lua, and work through the Setup checklist."
+    }
+    'already' {
+        Write-Host "Next: open OBS, then Tools > Scripts > game-replay-auto.lua, and work through the Setup checklist."
+    }
+    'other-copy' {
+        Write-Host "Final OBS step: your current scene collection loads another copy of the script:"
+        Write-Host "  $($scriptRegistration.OtherPath)"
+        Write-Host "  1. Open Tools > Scripts and remove that copy."
+        Write-Host "  2. Click + and select: $scriptTarget"
+    }
+    default {
+        Write-Host "Final OBS step:"
+        Write-Host "  1. Open Tools > Scripts."
+        Write-Host "  2. Remove any older duplicate copy of game-replay-auto.lua."
+        Write-Host "  3. Click + and select: $scriptTarget"
+    }
+}

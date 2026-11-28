@@ -1,14 +1,15 @@
 -- User-triggered setup actions and a local, continuously refreshed status page.
 -- No server, network listener, desktop capture, or retained property pointers.
 function controls.health()
-    local result = {capture=false, audio=false, capture_in_scene=false, audio_in_scene=false,
-        destination=directory_exists(output_root), save_hotkey=false}
+    local result = {capture=false, audio=false, capture_exists=false, audio_exists=false,
+        capture_in_scene=false, audio_in_scene=false, destination=directory_exists(output_root), save_hotkey=false}
     local scene_source = obs.obs_frontend_get_current_scene()
     local scene = scene_source and obs.obs_scene_from_source(scene_source) or nil
     for _, entry in ipairs({{"capture",game_capture_source,"game_capture"}, {"audio",game_audio_source,"wasapi_process_output_capture"}}) do
         local source = obs.obs_get_source_by_name(entry[2])
         if source then
-            result[entry[1]] = not obs.obs_source_removed(source) and obs.obs_source_get_unversioned_id(source) == entry[3]
+            result[entry[1] .. "_exists"] = not obs.obs_source_removed(source)
+            result[entry[1]] = result[entry[1] .. "_exists"] and obs.obs_source_get_unversioned_id(source) == entry[3]
             result[entry[1] .. "_in_scene"] = scene ~= nil and obs.obs_scene_find_source_recursive(scene, entry[2]) ~= nil
             obs.obs_source_release(source)
         end
@@ -23,33 +24,105 @@ function controls.health()
     local section = profile and (obs.config_get_string(profile,"Output","Mode") == "Advanced" and "AdvOut" or "SimpleOutput") or nil
     result.buffer_enabled = section ~= nil and obs.config_get_bool(profile, section, "RecRB")
     result.profile_seconds = section and obs.config_get_int(profile, section, "RecRBTime") or 0
+    -- OBS creates the replay output only when outputs are reset (startup or
+    -- Settings > Apply), so the profile flag alone does not mean it is usable.
+    local output = obs.obs_frontend_get_replay_buffer_output()
+    result.buffer_output = output ~= nil
+    if output then obs.obs_output_release(output) end
     return result
 end
+
+-- Each required check names the action that fixes it, so the panel can show
+-- only the buttons that are useful right now.
+function controls.setup_checks(health)
+    health = health or controls.health()
+    local checks = {}
+    local function add(ok, text, action) checks[#checks + 1] = {ok = ok, text = text, action = action} end
+    for _, entry in ipairs({{"capture", game_capture_source, "Game Capture"}, {"audio", game_audio_source, "Application Audio Capture"}}) do
+        local key, name, kind = entry[1], entry[2], entry[3]
+        if health[key] and health[key .. "_in_scene"] then
+            add(true, kind .. ' source "' .. name .. '" is in the current scene')
+        elseif health[key .. "_exists"] and not health[key] then
+            add(false, '"' .. name .. '" is not a ' .. kind .. " source. Pick a different source under Basics.")
+        elseif health[key] then
+            add(false, kind .. ' source "' .. name .. '" is not in the current scene. Click "Add missing capture sources".', "create_sources")
+        else
+            add(false, "There is no " .. kind .. ' source named "' .. name .. '". Click "Add missing capture sources".', "create_sources")
+        end
+    end
+    if not health.destination then
+        add(false, 'The clip folder does not exist yet. Click "Create the clip folder".', "prepare_folder")
+    elseif controls.write_probe == false and controls.write_probe_root == output_root then
+        add(false, "Cannot write to the clip folder. Check its permissions or choose another folder under Basics.")
+    else
+        add(true, "Clip folder is ready")
+    end
+    if not health.buffer_enabled then
+        add(false, 'Replay buffer is off in this OBS profile. Click "Turn on the replay buffer".', "enable_buffer")
+    elseif not health.buffer_output then
+        add(false, "Replay buffer is turned on but OBS has not created it yet. Restart OBS. If it stays unavailable, "
+            .. "your recording format (Lossless or Custom Output (FFmpeg)) does not support a replay buffer.")
+    else
+        add(true, "Replay buffer is enabled")
+    end
+    local complete = true
+    for _, check in ipairs(checks) do complete = complete and check.ok end
+    return checks, complete, health
+end
 function controls.setup_text()
-    local health = controls.health()
-    local function status(ready) return ready and "OK" or "Needs setup" end
-    return "First-run checks\nGame Capture: " .. status(health.capture and health.capture_in_scene)
-        .. "\nApplication audio: " .. status(health.audio and health.audio_in_scene)
-        .. "\nReplay folder exists: " .. status(health.destination)
-        .. "\nReplay buffer enabled in OBS: " .. tostring(health.buffer_enabled)
-        .. "\nOBS profile replay length: " .. health.profile_seconds .. " seconds"
-        .. "\nSave replay hotkey: " .. (health.save_hotkey and "Assigned" or "Choose one in OBS Settings > Hotkeys")
-        .. "\n" .. (controls.write_probe == true and "Replay folder write check passed"
-            or (controls.write_probe == false and "Replay folder write check failed" or "Use Check setup to test writing"))
+    local checks, complete, health = controls.setup_checks()
+    if complete then return "✓ Setup complete. Automation is ready for your next game." end
+    local lines = {"Finish these steps before automation can save clips:"}
+    for _, check in ipairs(checks) do lines[#lines + 1] = (check.ok and "✓ " or "✗ ") .. check.text end
+    if not health.save_hotkey then
+        lines[#lines + 1] = 'Tip: assign a key to "Save replay with confirmation" in OBS Settings > Hotkeys.'
+    end
+    return table.concat(lines, "\n")
+end
+controls.setup_actions = {"prepare_folder", "create_sources", "enable_buffer"}
+function controls.update_setup_visibility(props)
+    local checks = controls.setup_checks()
+    local needed = {}
+    for _, check in ipairs(checks) do if not check.ok and check.action then needed[check.action] = true end end
+    for _, name in ipairs(controls.setup_actions) do
+        local property = obs.obs_properties_get(props, name)
+        if property then obs.obs_property_set_visible(property, needed[name] == true) end
+    end
 end
 function controls.check_setup()
-    controls.write_probe = false
+    controls.write_probe, controls.write_probe_root = false, output_root
     if directory_exists(output_root) then
         local path = output_root .. "\\.obs-replay-write-check-" .. tostring(math.floor(now_seconds()*1000))
         controls.write_probe = user_store.write_text(path, "OBS replay write check")
         if controls.write_probe then kernel32.DeleteFileW(utf8_to_wide(path)) end
     end
-    controls.notice = controls.setup_text()
+    local checks, complete = controls.setup_checks()
+    local remaining = 0
+    for _, check in ipairs(checks) do if not check.ok then remaining = remaining + 1 end end
+    controls.notice = complete and "Setup check passed; a test file was written to the clip folder"
+        or ("Setup needs attention: " .. remaining .. (remaining == 1 and " item" or " items") .. " in the checklist above")
 end
 function controls.prepare_folder()
-    if not is_absolute_windows_path(output_root) then controls.notice = "Choose an absolute replay folder first"; return end
-    if not user_store.mkdir(output_root) then controls.notice = "Could not create the selected replay folder"; return end
+    if not is_absolute_windows_path(output_root) then controls.notice = "Choose a full clip folder path under Basics first"; return end
+    if not user_store.mkdir(output_root) then controls.notice = "Could not create the clip folder: " .. output_root; return end
     controls.check_setup()
+end
+function controls.enable_replay_buffer()
+    local profile = obs.obs_frontend_get_profile_config()
+    if not profile then controls.notice = "Cannot access the current OBS profile"; return end
+    local section = obs.config_get_string(profile, "Output", "Mode") == "Advanced" and "AdvOut" or "SimpleOutput"
+    -- This is a lasting user choice. Drop any temporary startup change to the
+    -- same key so restoring startup settings cannot turn it back off.
+    local kept = {}
+    for _, change in ipairs(profile_changes) do
+        if not (change.section == section and change.key == "RecRB") then kept[#kept + 1] = change end
+    end
+    profile_changes = kept
+    obs.config_set_bool(profile, section, "RecRB", true)
+    obs.config_save(profile)
+    controls.notice = "Replay buffer turned on in profile \"" .. tostring(obs.obs_frontend_get_current_profile())
+        .. "\". Restart OBS to finish enabling it."
+    obs.script_log(obs.LOG_INFO, controls.notice)
 end
 function controls.create_sources()
     if obs.obs_frontend_recording_active() or obs.obs_frontend_streaming_active() then
@@ -68,7 +141,7 @@ function controls.create_sources()
         if source then
             local valid = obs.obs_source_get_unversioned_id(source) == entry[2] and not obs.obs_source_removed(source)
             obs.obs_source_release(source)
-            if not valid then obs.obs_source_release(scene_source); controls.notice = "A selected source name is already used by another source type"; return end
+            if not valid then obs.obs_source_release(scene_source); controls.notice = '"' .. entry[1] .. '" is already used by a different kind of source; pick another name under Basics'; return end
         end
     end
     local complete = true
@@ -135,6 +208,8 @@ function controls.export_diagnostics()
     obs.obs_data_set_bool(report, "clipConfirmed", controls.last_saved ~= "")
     obs.obs_data_set_bool(report, "lowSpaceWarning", controls.storage_warning ~= nil)
     obs.obs_data_set_bool(report, "fallbackActive", controls.fallback_warning ~= nil)
+    local _, complete = controls.setup_checks(health)
+    obs.obs_data_set_bool(report, "setupComplete", complete)
     for key,value in pairs(health) do
         if type(value) == "boolean" then obs.obs_data_set_bool(report, key, value)
         else obs.obs_data_set_int(report, key, value) end
@@ -149,11 +224,24 @@ end
 function controls.add_setup_properties(props)
     obs.obs_properties_add_text(props, "setup_status", controls.setup_text(), obs.OBS_TEXT_INFO)
     for _, action in ipairs({
-        {"check_setup","Check setup and folder writing",controls.check_setup},
-        {"prepare_folder","Create the selected replay folder",controls.prepare_folder},
-        {"create_sources","Add missing capture sources to current scene",controls.create_sources},
-        {"live_status","Open live status",controls.open_status},
-        {"diagnostics","Export diagnostic report",controls.export_diagnostics},
+        {"create_sources","Add missing capture sources to the current scene",controls.create_sources},
+        {"prepare_folder","Create the clip folder",controls.prepare_folder},
+        {"enable_buffer","Turn on the replay buffer in this OBS profile",controls.enable_replay_buffer},
+        {"check_setup","Check setup again (includes a folder write test)",controls.check_setup},
+    }) do
+        local fn = action[3]
+        obs.obs_properties_add_button(props, action[1], action[2], function(p) fn(); return controls.refresh(p) end)
+    end
+    controls.update_setup_visibility(props)
+end
+function controls.add_maintenance_properties(props)
+    obs.obs_properties_add_text(props, "settings_location", "Preferences file: " .. (user_store.path or "initializing"), obs.OBS_TEXT_INFO)
+    obs.obs_properties_add_path(props, "settings_transfer_path", "Import/export file", obs.OBS_PATH_FILE_SAVE, "JSON (*.json)", nil)
+    obs.obs_properties_add_button(props, "export_settings", "Export settings", function(p) user_store.transfer(false); return controls.refresh(p) end)
+    obs.obs_properties_add_button(props, "import_settings", "Import settings (backs up current file)", function(p) user_store.transfer(true); return controls.refresh(p) end)
+    for _, action in ipairs({
+        {"live_status","Open live status page",controls.open_status},
+        {"diagnostics","Export diagnostic report (no personal paths or game names)",controls.export_diagnostics},
     }) do
         local fn = action[3]
         obs.obs_properties_add_button(props, action[1], action[2], function(p) fn(); return controls.refresh(p) end)

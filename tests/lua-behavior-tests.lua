@@ -20,6 +20,8 @@ function fixture.reset()
     controls.last_saved = ""; controls.save_requested_at = nil; controls.notice = ""; controls.fallback_root = ""
     controls.active_info = nil; controls.last_detected = nil; controls.settings = {}; controls.storage_warning = nil
     controls.low_space_gib = 5; controls.sound = false; controls.last_storage_warning = nil
+    controls.editor_loaded_key = nil; controls.write_probe = nil; controls.write_probe_root = nil
+    controls.message = "Waiting for a game"; fixture.scene = nil
     controls.free_bytes = function() return 100 * 1073741824 end
     fixture.saves = 0; fixture.saved_path = ""
     if fixture.closed then prune_game_identities(true) end
@@ -298,5 +300,103 @@ fixture.test("status displays state, destination, and confirmed clip", function(
     controls.pause(); controls.refresh(props)
     assert(props.automation_status.text:find("paused"))
 end)
+local function top_level_names(props)
+    local names = {}
+    for _, property in ipairs(props._order) do names[#names + 1] = property.name end
+    return table.concat(names, ",")
+end
+fixture.test("panel groups every stored preference and hides advanced settings by default", function()
+    controls.settings.show_advanced = false
+    local props = script_properties()
+    assert(top_level_names(props) == "group_setup,group_status,group_basics,group_games,show_advanced,group_advanced,group_maintenance",
+        "Unexpected layout: " .. top_level_names(props))
+    for key in pairs(user_store.fields) do
+        -- Editor rules are edited through the editor fields, not as raw text.
+        if key ~= "ui_game_overrides" then assert(obs.obs_properties_get(props, key), "Preference has no control: " .. key) end
+    end
+    for _, key in ipairs({"output_root", "game_capture_source", "game_audio_source", "default_replay_seconds"}) do
+        assert(props.group_basics.content[key], "Basic setting is not under Basics: " .. key)
+    end
+    assert(not props.group_advanced.visible and props.group_advanced.content.match_priority)
+    controls.settings.show_advanced = true
+    assert(props.show_advanced.modified(props, props.show_advanced, controls.settings))
+    assert(props.group_advanced.visible)
+    local priority = obs.obs_properties_get(props, "match_priority")
+    assert(priority.kind == "list" and #priority.items == 3 and priority.items[1].value == 2, "Match priority is not a labelled list")
+    -- Pause and Resume replace each other.
+    assert(obs.obs_properties_get(props, "pause").visible and not obs.obs_properties_get(props, "resume").visible)
+    controls.pause(); controls.refresh(props)
+    assert(not obs.obs_properties_get(props, "pause").visible and obs.obs_properties_get(props, "resume").visible)
+end)
+fixture.test("setup checklist names each fix and collapses when complete", function()
+    fixture.sources = {}
+    local props = script_properties()
+    local text = obs.obs_properties_get(props, "setup_status").text
+    assert(text:find('no Game Capture source named "Game Capture"', 1, true), text)
+    assert(text:find("Replay buffer is off", 1, true), text)
+    assert(obs.obs_properties_get(props, "create_sources").visible and obs.obs_properties_get(props, "enable_buffer").visible)
+    assert(not obs.obs_properties_get(props, "prepare_folder").visible, "Existing folder offered a create button")
+
+    fixture.reset()
+    fixture.sources["Game Capture"].id = "image_source"
+    assert(controls.setup_text():find('"Game Capture" is not a Game Capture source', 1, true))
+
+    fixture.reset()
+    fixture.scene = { items = { ["Game Capture"] = true, ["Game Audio"] = true } }
+    controls.enable_replay_buffer()
+    assert(fixture.profile["SimpleOutput.RecRB"] == true and controls.notice:find("Restart OBS", 1, true))
+    fixture.output = nil
+    assert(controls.setup_text():find("has not created it yet", 1, true))
+    fixture.output = { directory = [[C:\Recordings]], format = "%CCYY" }
+    props = script_properties()
+    assert(obs.obs_properties_get(props, "setup_status").text:find("Setup complete", 1, true))
+    for _, name in ipairs({"create_sources", "prepare_folder", "enable_buffer"}) do
+        assert(not obs.obs_properties_get(props, name).visible, "Fix button shown after setup: " .. name)
+    end
+    assert(obs.obs_properties_get(props, "check_setup").visible)
+    output_root = [[E:\Missing]]
+    assert(controls.setup_text():find("Create the clip folder", 1, true))
+end)
+fixture.test("turning on the replay buffer survives restoring startup settings", function()
+    fixture.profile["SimpleOutput.RecRB"] = false
+    profile_changes = { { profile = "Original", section = "SimpleOutput", key = "RecRB", kind = "bool",
+        original = false, applied = true, had_user_value = true } }
+    controls.enable_replay_buffer()
+    restore_profile_settings()
+    assert(fixture.profile["SimpleOutput.RecRB"] == true)
+end)
+fixture.test("never capture writes a rule that outranks the default and can be undone", function()
+    fixture.select(); assert(fixture.active and replay_state.owned)
+    local props = script_properties()
+    controls.never_capture(); controls.refresh(props)
+    assert(not fixture.active, "Never capture left the owned buffer running")
+    assert(controls.settings.ui_game_overrides == "game.exe=enabled=false", controls.settings.ui_game_overrides)
+    poll_foreground_game(); assert(not fixture.active)
+    local saved = obs.obs_properties_get(props, "editor_saved")
+    assert(#saved.items == 2 and saved.items[2].label:find("never captured", 1, true))
+    -- Selecting the saved rule loads it into the editor; re-firing does not reload.
+    controls.settings.editor_saved = "game.exe"
+    assert(saved.modified(props, saved, controls.settings))
+    assert(controls.settings.editor_exe == "game.exe" and controls.settings.editor_enabled == false)
+    controls.settings.editor_enabled = true
+    assert(not saved.modified(props, saved, controls.settings))
+    assert(controls.settings.editor_enabled == true, "Refreshing the dialog discarded an unapplied edit")
+    controls.apply_editor(false)
+    poll_foreground_game(); assert(fixture.active, "Re-allowed game did not start")
+end)
+fixture.test("editor rules may leave the folder and replay length automatic", function()
+    fixture.select(); controls.use_current()
+    local s = controls.settings
+    assert(s.editor_seconds == 0, "Use current game pinned the default replay length")
+    s.editor_folder = ""; s.editor_fullscreen = false
+    controls.apply_editor(false)
+    assert(s.ui_game_overrides == "game.exe=fullscreen_only=false;enabled=true", s.ui_game_overrides)
+    assert(s.editor_saved == "game.exe")
+    local name, rule = resolve_game_identity(fixture.info)
+    assert(name == "Game Alpha" and rule.replay_seconds == nil and rule.fullscreen_only == false)
+    controls.apply_editor(true)
+    assert(s.ui_game_overrides == "" and s.editor_saved == "")
+end)
+
 prune_game_identities(true)
 return table.concat(fixture.results, "\n") .. "\nLua behavioral tests passed: " .. #fixture.results

@@ -178,6 +178,58 @@ try {
     if ((Get-FileHash -LiteralPath $prefsPath).Hash -ne $invalidHash) { throw 'Upgrade replaced malformed canonical settings.' }
     Write-Host 'PASS runtime repair can update files without replacing malformed preferences'
 
+    # Fresh installs add the script to the current scene collection only, keep
+    # other scripts, never duplicate the automation, and honor the opt-out.
+    function New-FreshFixture([string]$Name, [string]$IniName, [string]$IniValue, [string]$SceneJson) {
+        $root = Join-Path $tempRoot $Name
+        $paths = [pscustomobject]@{ Scripts = (Join-Path $root 'scripts'); Config = (Join-Path $root 'obs-config'); Replays = (Join-Path $root 'replays') }
+        $scenes = Join-Path $paths.Config 'basic\scenes'
+        New-Item -ItemType Directory -Path $paths.Scripts, $paths.Replays, $scenes -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $paths.Config $IniName), "[General]`r`nName=x`r`n[Basic]`r`nProfile=Main`r`nSceneCollection=Fresh`r`nSceneCollectionFile=$IniValue`r`n", [Text.UTF8Encoding]::new($true))
+        [IO.File]::WriteAllText((Join-Path $scenes 'Fresh.json'), $SceneJson)
+        [IO.File]::WriteAllText((Join-Path $scenes 'Other.json'), '{"sources":[]}')
+        return $paths
+    }
+    function Invoke-FreshInstall($Paths, [switch]$Skip) {
+        $resultFile = Join-Path $Paths.Config 'registration.txt'
+        & (Join-Path $ProjectRoot 'install.ps1') -ScriptsDir $Paths.Scripts -ObsConfigRoot $Paths.Config -OutputRoot $Paths.Replays `
+            -NonInteractive -NoStartMenuShortcut -SkipScriptRegistration:$Skip -ScriptRegistrationResultFile $resultFile 6>$null
+        return [IO.File]::ReadAllText($resultFile)
+    }
+    function Get-FreshScripts($Paths) {
+        $scene = [IO.File]::ReadAllText((Join-Path $Paths.Config 'basic\scenes\Fresh.json')) | ConvertFrom-Json
+        $modules = $scene.PSObject.Properties['modules']
+        if ($null -eq $modules) { return ,@() }
+        $entries = $modules.Value.PSObject.Properties['scripts-tool']
+        if ($null -eq $entries) { return ,@() }
+        return ,@($entries.Value)
+    }
+    $fresh = New-FreshFixture 'fresh-user-ini' 'user.ini' 'Fresh.json' '{"sources":[{"name":"Keep","id":"color_source","settings":{"color":7}}],"modules":{"scripts-tool":[{"path":"C:/other/script.lua","settings":{"value":12}}],"output-timer":{"streamTimerHours":0}}}'
+    $otherBefore = (Get-FileHash -LiteralPath (Join-Path $fresh.Config 'basic\scenes\Other.json')).Hash
+    if ((Invoke-FreshInstall $fresh) -ne 'registered') { throw 'Fresh install did not register the script.' }
+    $registered = Get-FreshScripts $fresh
+    $expectedPath = (Join-Path $fresh.Scripts 'game-replay-auto.lua').Replace('\', '/')
+    if ($registered.Count -ne 2 -or $registered[0].path -ne 'C:/other/script.lua' -or $registered[0].settings.value -ne 12 -or $registered[1].path -ne $expectedPath) {
+        throw 'Registration did not append exactly one entry after the existing script.'
+    }
+    $scene = [IO.File]::ReadAllText((Join-Path $fresh.Config 'basic\scenes\Fresh.json')) | ConvertFrom-Json
+    if ($scene.sources[0].settings.color -ne 7 -or $scene.modules.'output-timer'.streamTimerHours -ne 0) { throw 'Registration altered unrelated scene data.' }
+    if ((Get-FileHash -LiteralPath (Join-Path $fresh.Config 'basic\scenes\Other.json')).Hash -ne $otherBefore) { throw 'Registration changed another scene collection.' }
+    if (-not (Test-Path -LiteralPath (Join-Path $fresh.Config 'basic\scenes\Fresh.json.bak'))) { throw 'Registration did not back up the scene collection.' }
+    # Repeating setup is now an upgrade and must not add the script again.
+    if ((Invoke-FreshInstall $fresh) -ne 'skipped' -or (Get-FreshScripts $fresh).Count -ne 2) { throw 'Upgrade re-registered the script.' }
+    Write-Host 'PASS fresh install loads the script in the current scene collection once'
+
+    $legacy = New-FreshFixture 'fresh-global-ini' 'global.ini' 'Fresh' '{"sources":[]}'
+    if ((Invoke-FreshInstall $legacy) -ne 'registered' -or (Get-FreshScripts $legacy).Count -ne 1) { throw 'global.ini collection name was not resolved.' }
+    $duplicate = New-FreshFixture 'fresh-old-copy' 'user.ini' 'Fresh.json' '{"sources":[],"modules":{"scripts-tool":[{"path":"D:/Old OBS/game-replay-auto.lua","settings":{}}]}}'
+    if ((Invoke-FreshInstall $duplicate) -ne 'other-copy' -or (Get-FreshScripts $duplicate).Count -ne 1) { throw 'A second copy of the automation was registered.' }
+    $optOut = New-FreshFixture 'fresh-opt-out' 'user.ini' 'Fresh.json' '{"sources":[]}'
+    if ((Invoke-FreshInstall $optOut -Skip) -ne 'skipped' -or (Get-FreshScripts $optOut).Count -ne 0) { throw 'SkipScriptRegistration was ignored.' }
+    $missing = New-FreshFixture 'fresh-missing' 'user.ini' 'Gone.json' '{"sources":[]}'
+    if ((Invoke-FreshInstall $missing) -ne 'no-collection') { throw 'A missing current collection was not reported.' }
+    Write-Host 'PASS registration handles global.ini, existing copies, opt-out, and missing collections'
+
     # Test the path parser without running installer entrypoint code.
     $tokens = $null; $errors = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $ProjectRoot 'install.ps1'), [ref]$tokens, [ref]$errors)
