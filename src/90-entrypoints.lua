@@ -110,6 +110,9 @@ end
 
 function script_load(settings)
 	script_update(settings)
+	-- The saved-rule selection persists; start from it so opening the dialog
+	-- does not reload that rule over the editor's unapplied values.
+	controls.editor_loaded_key = obs.obs_data_get_string(settings, "editor_saved")
 	obs.obs_frontend_add_event_callback(on_frontend_event)
 	for _, action in ipairs({{"pause", "Pause replay automation", controls.pause}, {"resume", "Resume replay automation", controls.resume},
 		{"ignore", "Ignore current game for this session", controls.ignore}, {"save", "Save replay with confirmation", controls.save_replay},

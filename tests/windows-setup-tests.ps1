@@ -19,7 +19,7 @@ $configDirectory = Join-Path $testRoot 'OBS config'
 $replayDirectory = Join-Path $testRoot ('Clips ' + [char]0x00e9 + ' & games')
 $scriptsDirectory = Join-Path $obsDirectory 'data\scripts\obs-game-replay-automation'
 $utf8 = [Text.UTF8Encoding]::new($false)
-$arguments = @('/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/SP-', '/NORESTART', '/NOICONS', '/TASKS=""',
+$arguments = @('/CURRENTUSER', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/SP-', '/NORESTART', '/NOICONS', '/TASKS="registerscript"',
     ('/DIR="' + $appDirectory + '"'), ('/OBSROOT="' + $obsDirectory + '"'),
     ('/OBSCONFIGROOT="' + $configDirectory + '"'), ('/REPLAYROOT="' + $replayDirectory + '"'))
 $uninstaller = Join-Path $appDirectory 'unins000.exe'

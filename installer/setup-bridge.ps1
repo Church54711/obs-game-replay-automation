@@ -157,6 +157,7 @@ function Remove-Installation {
 }
 
 $registration = 'skipped'
+$otherScript = ''
 try {
     $AppDir = Get-AbsolutePath $AppDir
     Assert-ObsClosed
@@ -207,13 +208,18 @@ try {
             [IO.File]::WriteAllText($pendingState, ($state | ConvertTo-Json), $utf8)
             & (Join-Path $payload 'install.ps1') @parameters
             Move-Item -LiteralPath $pendingState -Destination $statePath -Force
-            if (Test-Path -LiteralPath $registrationFile -PathType Leaf) {
-                $registration = [IO.File]::ReadAllText($registrationFile).Trim()
-            }
+            # Advisory: the installation has already committed.
+            try {
+                if (Test-Path -LiteralPath $registrationFile -PathType Leaf) {
+                    $lines = @([IO.File]::ReadAllLines($registrationFile))
+                    if ($lines.Count -ge 1) { $registration = $lines[0].Trim() }
+                    if ($lines.Count -ge 2) { $otherScript = $lines[1].Trim() }
+                }
+            } catch { Write-Warning "Could not read the script registration result: $_" }
         }
     }
     # Setup reads the registration outcome to word its final page.
-    [IO.File]::WriteAllText($ResultFile, ('OK' + "`r`n" + 'ScriptRegistration=' + $registration), $utf8)
+    [IO.File]::WriteAllText($ResultFile, ('OK' + "`r`n" + 'ScriptRegistration=' + $registration + "`r`n" + 'OtherScript=' + $otherScript), $utf8)
     exit 0
 } catch {
     [IO.File]::WriteAllText($ResultFile, $_.Exception.Message, $utf8)

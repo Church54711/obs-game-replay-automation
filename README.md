@@ -27,9 +27,13 @@ OBS scene collection, so there is nothing to browse for. Open OBS, go to
 at the top. Each remaining step has its own button.
 
 Setup can only do this when OBS has been opened at least once, because the
-scene collection does not exist before then. It never adds a second copy if
-the collection already loads one; the last page tells you when you need to add
-or replace the script yourself. Clear **Load the script in OBS for me** in
+scene collection does not exist before then. It only inserts the script entry
+and leaves the rest of the file exactly as OBS wrote it, keeping a
+`.before-game-replay.bak` copy. It never adds a second copy if the collection
+already loads one, and it leaves collections alone when OBS keeps them in a
+custom location. The last page tells you when you need to add or replace the
+script yourself. Upgrades never re-add a script you removed; reinstalling after
+an uninstall loads it again. Clear **Load the script in OBS for me** in
 Setup to skip this step. This project is an OBS Lua script, so OBS loads it
 through Tools > Scripts. There is no native plugin DLL.
 
@@ -179,9 +183,11 @@ While setup is incomplete, the checklist also suggests assigning a save hotkey.
   suppression and session-only ignores, and keeps permanent exclusions.
 - **Ignore current game for this session** suppresses that game process until
   Resume or script reload. It does not change your permanent configuration.
-- **Never capture current app** permanently excludes the app that triggered
-  automation by mistake. It saves a per-game rule, so you can undo it in the
-  per-game editor.
+- **Never capture** permanently excludes the app that triggered automation by
+  mistake. The button names the app it will exclude. It saves per-game rules,
+  so you can undo it in the per-game editor, and it also turns off that app's
+  title-specific rules. Java apps (`javaw.exe`) are excluded by window title
+  only, so other Java games keep working.
 
 Assign shortcuts under **Settings > Hotkeys**: Pause replay automation, Resume
 replay automation, Ignore current game for this session, Save replay with
@@ -225,7 +231,9 @@ current-game selection suggests the title for Java games.
 
 Leave the folder name blank to name the folder automatically, and set the
 replay length to 0 to use your default. Those rules then follow later changes
-to the defaults.
+to the defaults. **Use current game** leaves the folder blank unless a rule
+already sets one, and tells you which folder the game's clips go to now.
+Choosing **New rule** clears the editor.
 
 Editor rules are saved in the shared user settings file. They override matching
 advanced per-game rules for folder, duration, fullscreen, and enabled state,

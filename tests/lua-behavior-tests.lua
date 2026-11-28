@@ -22,6 +22,7 @@ function fixture.reset()
     controls.low_space_gib = 5; controls.sound = false; controls.last_storage_warning = nil
     controls.editor_loaded_key = nil; controls.write_probe = nil; controls.write_probe_root = nil
     controls.message = "Waiting for a game"; fixture.scene = nil
+    fixture.config_save_result = nil; controls.rendered_setup_text = nil
     controls.free_bytes = function() return 100 * 1073741824 end
     fixture.saves = 0; fixture.saved_path = ""
     if fixture.closed then prune_game_identities(true) end
@@ -396,6 +397,93 @@ fixture.test("editor rules may leave the folder and replay length automatic", fu
     assert(name == "Game Alpha" and rule.replay_seconds == nil and rule.fullscreen_only == false)
     controls.apply_editor(true)
     assert(s.ui_game_overrides == "" and s.editor_saved == "")
+end)
+
+fixture.test("match priority labels use OBS window_priority values", function()
+    local props = script_properties()
+    local values = {}
+    for _, item in ipairs(obs.obs_properties_get(props, "match_priority").items) do values[item.label] = item.value end
+    assert(values["Window title must match"] == 1, "Title-only must be WINDOW_PRIORITY_TITLE (1)")
+    assert(values["Match title, otherwise find window of same type"] == 0, "Same type must be WINDOW_PRIORITY_CLASS (0)")
+    assert(values["Match title, otherwise find window of same executable"] == 2)
+end)
+fixture.test("New rule clears the editor and reopening keeps unapplied edits", function()
+    fixture.select(); controls.use_current()
+    local s = controls.settings
+    s.editor_folder = "Alpha Clips"; controls.apply_editor(false)
+    local props = script_properties()
+    local saved = obs.obs_properties_get(props, "editor_saved")
+    s.editor_saved = ""
+    assert(saved.modified(props, saved, s))
+    assert(s.editor_exe == "" and s.editor_folder == "" and s.editor_enabled == true, "New rule kept the previous rule's fields")
+    -- script_load seeds the guard from the stored selection, so reopening the
+    -- dialog after a restart does not reload the rule over unapplied edits.
+    s.editor_saved = "game.exe"; s.editor_folder = "Unapplied"
+    controls.editor_loaded_key = obs.obs_data_get_string(s, "editor_saved")
+    assert(not saved.modified(props, saved, s) and s.editor_folder == "Unapplied")
+end)
+fixture.test("Use current game leaves the folder automatic and says where clips go", function()
+    fixture.select(); controls.use_current()
+    assert(controls.settings.editor_folder == "", "Use current game pinned the automatic folder")
+    assert(controls.notice:find('"Game Alpha"', 1, true), controls.notice)
+end)
+fixture.test("never capture also turns off title rules and names its target", function()
+    fixture.select()
+    local s = controls.settings
+    s.editor_exe = "game.exe"; s.editor_title = "game alpha"; s.editor_folder = ""; s.editor_seconds = 0
+    s.editor_fullscreen = true; s.editor_enabled = true
+    controls.apply_editor(false)
+    local props = script_properties()
+    assert(obs.obs_properties_get(props, "never_capture").text == "Never capture game.exe")
+    controls.never_capture()
+    assert(controls.notice:find("also turned off 1 title-specific rule", 1, true), controls.notice)
+    poll_foreground_game(); fixture.now = fixture.now + 3; poll_foreground_game()
+    assert(not fixture.active, "A title-specific allow rule resumed capture")
+    assert(find_game_override(fixture.info).enabled == false)
+end)
+fixture.test("never capture scopes Java apps to the window title", function()
+    local java = { pid = 2, exe = "javaw.exe", title = "Some Tool | Settings", class_name = "Fixture", hwnd = 20, is_fullscreen = true, is_excluded = false }
+    controls.last_detected = java
+    assert(controls.never_capture_label() == "Never capture javaw.exe (this window title)")
+    controls.never_capture()
+    assert(controls.settings.ui_game_overrides == "javaw.exe|some tool=enabled=false", controls.settings.ui_game_overrides)
+    local other = { pid = 2, exe = "javaw.exe", title = "Minecraft 1.21", hwnd = 21 }
+    assert(find_game_override(other) == nil, "Excluding one Java app excluded every Java game")
+end)
+fixture.test("a refused settings save leaves editor rules unchanged", function()
+    fixture.select(); controls.use_current()
+    local s = controls.settings
+    s.editor_folder = "Kept"; controls.apply_editor(false)
+    local before, rules = s.ui_game_overrides, #controls.overrides
+    local save, disabled = user_store.save, user_store.disabled
+    user_store.disabled = false
+    user_store.save = function() controls.notice = "Settings not saved: Invalid per-game rules"; return false end
+    local ok, err = pcall(function()
+        s.editor_folder = "Changed"; controls.apply_editor(false)
+        assert(s.ui_game_overrides == before and #controls.overrides == rules, "Failed save left unsaved rules in settings")
+        assert(controls.notice == "Settings not saved: Invalid per-game rules", controls.notice)
+    end)
+    user_store.save, user_store.disabled = save, disabled
+    assert(ok, err)
+end)
+fixture.test("a failed profile save keeps the replay buffer button available", function()
+    fixture.config_save_result = -1
+    controls.enable_replay_buffer()
+    assert(fixture.profile["SimpleOutput.RecRB"] == false and controls.notice:find("Could not save", 1, true))
+    local props = script_properties()
+    assert(obs.obs_properties_get(props, "enable_buffer").visible)
+end)
+fixture.test("changing Basics refreshes the checklist from pending dialog values", function()
+    local s = controls.settings
+    s.output_root = [[C:\Replays]]; s.game_capture_source = "Game Capture"; s.game_audio_source = "Game Audio"
+    fixture.scene = { items = { ["Game Capture"] = true, ["Game Audio"] = true } }
+    local props = script_properties()
+    local capture = obs.obs_properties_get(props, "game_capture_source")
+    s.game_capture_source = "Other Capture"
+    assert(capture.modified(props, capture, s), "Changing the source did not refresh the checklist")
+    assert(obs.obs_properties_get(props, "setup_status").text:find('no Game Capture source named "Other Capture"', 1, true))
+    assert(obs.obs_properties_get(props, "create_sources").visible)
+    assert(not capture.modified(props, capture, s), "An unchanged checklist still forced a dialog refresh")
 end)
 
 prune_game_identities(true)

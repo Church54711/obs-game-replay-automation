@@ -298,6 +298,12 @@ function Restart-Elevated {
     if ($NonInteractive) {
         $commandParts += "-NonInteractive"
     }
+    if ($SkipScriptRegistration) {
+        $commandParts += "-SkipScriptRegistration"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ScriptRegistrationResultFile)) {
+        $commandParts += @("-ScriptRegistrationResultFile", (ConvertTo-PowerShellLiteral -Value $ScriptRegistrationResultFile))
+    }
 
     $encodedCommand = [Convert]::ToBase64String(
         [System.Text.Encoding]::Unicode.GetBytes(($commandParts -join " "))
@@ -536,6 +542,28 @@ function Set-SafeGameCaptureHookDefaults {
     }
 }
 
+function Get-ObsLocationOverride {
+    param([Parameter(Mandatory = $true)][string]$ConfigRoot)
+
+    # OBS 31+ can move user settings and scene collections with [Locations]
+    # in global.ini. OBS uses a location only when it exists. Setup edits only
+    # the default layout, so any active override disables registration.
+    $globalIni = Join-Path $ConfigRoot 'global.ini'
+    if (-not (Test-Path -LiteralPath $globalIni -PathType Leaf)) { return $null }
+    $defaultParent = [System.IO.Path]::GetFullPath((Split-Path -Parent $ConfigRoot)).TrimEnd('\')
+    $section = ''
+    foreach ($line in [System.IO.File]::ReadAllLines($globalIni)) {
+        $trimmed = $line.Trim().TrimStart([char]0xFEFF)
+        if ($trimmed -match '^\[(.+)\]$') { $section = $matches[1]; continue }
+        if ($section -ne 'Locations' -or $trimmed -notmatch '^(Configuration|SceneCollections)=(.*)$') { continue }
+        $value = $matches[2].Trim()
+        if ($value -eq '') { continue }
+        try { $location = [System.IO.Path]::GetFullPath($value.Replace('/', '\')).TrimEnd('\') } catch { continue }
+        if ($location -ine $defaultParent -and (Test-Path -LiteralPath $location -PathType Container)) { return $location }
+    }
+    return $null
+}
+
 function Get-CurrentSceneCollectionPath {
     param([Parameter(Mandatory = $true)][string]$ConfigRoot)
 
@@ -551,13 +579,101 @@ function Get-CurrentSceneCollectionPath {
             if ($section -ne 'Basic' -or $trimmed -notmatch '^SceneCollectionFile=(.+)$') { continue }
             $fileName = $matches[1].Trim()
             if ($fileName -notmatch '(?i)\.json$') { $fileName += '.json' }
-            if ($fileName -match '[\\/:]' -or $fileName.StartsWith('.')) { return $null }
+            if ($fileName.StartsWith('.') -or $fileName.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) { return $null }
             $path = Join-Path (Join-Path $ConfigRoot 'basic\scenes') $fileName
             if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
             return $null
         }
     }
     return $null
+}
+
+# Minimal JSON scanning so registration can insert one entry into a scene
+# collection without re-serializing it. Every other character stays exactly as
+# OBS wrote it, including number formats such as 1.0 that OBS reads as doubles.
+$script:JsonStructuralChars = [char[]]@('"', '{', '}', '[', ']')
+$script:JsonStringChars = [char[]]@('"', '\')
+function Skip-JsonWhitespace([string]$Text, [int]$Index) {
+    while ($Index -lt $Text.Length -and [char]::IsWhiteSpace($Text[$Index])) { $Index++ }
+    return $Index
+}
+function Skip-JsonString([string]$Text, [int]$Index) {
+    $Index++
+    while ($true) {
+        $Index = $Text.IndexOfAny($script:JsonStringChars, $Index)
+        if ($Index -lt 0) { throw 'Unterminated JSON string.' }
+        if ($Text[$Index] -eq '\') { $Index += 2; continue }
+        return $Index + 1
+    }
+}
+function Skip-JsonValue([string]$Text, [int]$Index) {
+    if ($Index -ge $Text.Length) { throw 'Missing JSON value.' }
+    $char = $Text[$Index]
+    if ($char -eq '"') { return (Skip-JsonString $Text $Index) }
+    if ($char -ne '{' -and $char -ne '[') {
+        while ($Index -lt $Text.Length -and ',}]'.IndexOf($Text[$Index]) -lt 0 -and -not [char]::IsWhiteSpace($Text[$Index])) { $Index++ }
+        return $Index
+    }
+    $depth = 0
+    while ($true) {
+        $Index = $Text.IndexOfAny($script:JsonStructuralChars, $Index)
+        if ($Index -lt 0) { throw 'Unterminated JSON container.' }
+        $char = $Text[$Index]
+        if ($char -eq '"') { $Index = Skip-JsonString $Text $Index; continue }
+        if ($char -eq '{' -or $char -eq '[') { $depth++ }
+        else {
+            $depth--
+            if ($depth -eq 0) { return $Index + 1 }
+        }
+        $Index++
+    }
+}
+function Get-JsonObjectMembers([string]$Text, [int]$Open) {
+    $members = [System.Collections.Generic.List[object]]::new()
+    $index = $Open + 1
+    while ($true) {
+        $index = Skip-JsonWhitespace $Text $index
+        if ($index -ge $Text.Length) { throw 'Unterminated JSON object.' }
+        if ($Text[$index] -eq '}') { return [pscustomobject]@{ Close = $index; Members = $members.ToArray() } }
+        if ($Text[$index] -eq ',') { $index++; continue }
+        if ($Text[$index] -ne '"') { throw 'Expected a JSON key.' }
+        $keyEnd = Skip-JsonString $Text $index
+        $key = $Text.Substring($index + 1, $keyEnd - $index - 2)
+        $index = Skip-JsonWhitespace $Text $keyEnd
+        if ($index -ge $Text.Length -or $Text[$index] -ne ':') { throw 'Expected a JSON colon.' }
+        $valueStart = Skip-JsonWhitespace $Text ($index + 1)
+        $valueEnd = Skip-JsonValue $Text $valueStart
+        $members.Add([pscustomobject]@{ Key = $key; Start = $valueStart; End = $valueEnd })
+        $index = $valueEnd
+    }
+}
+function Get-ScriptRegistrationInsertion([string]$Text, [string]$EntryJson) {
+    # Returns where to insert the entry, or $null for an unexpected layout.
+    $root = Skip-JsonWhitespace $Text 0
+    if ($root -ge $Text.Length -or $Text[$root] -ne '{') { return $null }
+    $rootObject = Get-JsonObjectMembers $Text $root
+    $modules = @($rootObject.Members | Where-Object { $_.Key -ceq 'modules' })
+    if ($modules.Count -gt 1) { return $null }
+    if ($modules.Count -eq 0) {
+        $member = '"modules":{"scripts-tool":[' + $EntryJson + ']}'
+        if ($rootObject.Members.Count -eq 0) { return [pscustomobject]@{ Index = $root + 1; Text = $member } }
+        return [pscustomobject]@{ Index = $rootObject.Members[-1].End; Text = ',' + $member }
+    }
+    if ($Text[$modules[0].Start] -ne '{') { return $null }
+    $modulesObject = Get-JsonObjectMembers $Text $modules[0].Start
+    $scripts = @($modulesObject.Members | Where-Object { $_.Key -ceq 'scripts-tool' })
+    if ($scripts.Count -gt 1) { return $null }
+    if ($scripts.Count -eq 0) {
+        $member = '"scripts-tool":[' + $EntryJson + ']'
+        if ($modulesObject.Members.Count -eq 0) { return [pscustomobject]@{ Index = $modules[0].Start + 1; Text = $member } }
+        return [pscustomobject]@{ Index = $modulesObject.Members[-1].End; Text = ',' + $member }
+    }
+    $array = $scripts[0]
+    if ($Text[$array.Start] -ne '[') { return $null }
+    $lastItemEnd = $array.End - 1
+    while ($lastItemEnd -gt $array.Start + 1 -and [char]::IsWhiteSpace($Text[$lastItemEnd - 1])) { $lastItemEnd-- }
+    if ($lastItemEnd -eq $array.Start + 1) { return [pscustomobject]@{ Index = $array.Start + 1; Text = $EntryJson } }
+    return [pscustomobject]@{ Index = $lastItemEnd; Text = ',' + $EntryJson }
 }
 
 function Register-ObsScript {
@@ -567,52 +683,71 @@ function Register-ObsScript {
     )
 
     # Adds this script to the current scene collection's Tools > Scripts list,
-    # exactly as OBS saves it. Never adds a second copy of the automation.
+    # in the format OBS saves. Never adds a second copy of the automation, and
+    # never re-serializes the collection: the only change is the inserted entry.
     $result = [pscustomobject]@{ Status = 'no-collection'; ScenePath = $null; OtherPath = $null; BackupPath = $null }
+    if ($null -ne (Get-ObsLocationOverride -ConfigRoot $ConfigRoot)) { $result.Status = 'custom-location'; return $result }
     $scenePath = Get-CurrentSceneCollectionPath -ConfigRoot $ConfigRoot
     if ($null -eq $scenePath) { return $result }
     $result.ScenePath = $scenePath
+    $entryPath = $ScriptPath.Replace('\', '/')
+    $entryJson = '{"path":' + (ConvertTo-Json -InputObject $entryPath -Compress) + ',"settings":{}}'
     try {
-        $collection = [System.IO.File]::ReadAllText($scenePath) | ConvertFrom-Json
+        $bytes = [System.IO.File]::ReadAllBytes($scenePath)
+        $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+        $offset = if ($hasBom) { 3 } else { 0 }
+        $original = [System.Text.UTF8Encoding]::new($false, $true).GetString($bytes, $offset, $bytes.Length - $offset)
+        $collection = $original | ConvertFrom-Json
+        $entries = @()
+        $modules = if ($null -ne $collection) { Get-OptionalPropertyValue -InputObject $collection -Name 'modules' } else { $null }
+        if ($null -ne $modules) {
+            $entries = @(Get-OptionalPropertyValue -InputObject $modules -Name 'scripts-tool' | Where-Object { $null -ne $_ })
+        }
+        foreach ($entry in $entries) {
+            $path = [string](Get-OptionalPropertyValue -InputObject $entry -Name 'path')
+            if ([string]::IsNullOrWhiteSpace($path)) { continue }
+            $normalized = $path
+            try { $normalized = [System.IO.Path]::GetFullPath($path) } catch { }
+            if ($normalized -ieq $ScriptPath) { $result.Status = 'already'; return $result }
+            if (($path -split '[\\/]')[-1] -ieq 'game-replay-auto.lua') {
+                $result.Status = 'other-copy'
+                $result.OtherPath = $path
+                return $result
+            }
+        }
+        $insertion = Get-ScriptRegistrationInsertion $original $entryJson
+        if ($null -eq $insertion) { throw 'Unexpected scene collection layout.' }
+        $updated = $original.Insert($insertion.Index, $insertion.Text)
+        $verified = $updated | ConvertFrom-Json
+        $verifiedEntries = @($verified.modules.'scripts-tool' | Where-Object { $null -ne $_ })
+        $ours = @($verifiedEntries | Where-Object { [string](Get-OptionalPropertyValue -InputObject $_ -Name 'path') -ceq $entryPath })
+        if ($ours.Count -ne 1 -or $verifiedEntries.Count -ne $entries.Count + 1) { throw 'The edited scene collection did not list the script exactly once.' }
     } catch {
-        Write-Warning "Could not read the current OBS scene collection '$scenePath'; add the script in Tools > Scripts instead."
+        Write-Warning "Could not add the script to OBS scene collection '$scenePath'; it was not changed. Add the script in Tools > Scripts instead. $($_.Exception.Message)"
         $result.Status = 'unreadable'
         return $result
     }
-    if ($null -eq $collection) { $result.Status = 'unreadable'; return $result }
-    $modules = Get-OptionalPropertyValue -InputObject $collection -Name 'modules'
-    if ($null -eq $modules) {
-        $modules = [pscustomobject]@{}
-        $collection | Add-Member -MemberType NoteProperty -Name 'modules' -Value $modules -Force
-    }
-    $entries = @(Get-OptionalPropertyValue -InputObject $modules -Name 'scripts-tool' | Where-Object { $null -ne $_ })
-    foreach ($entry in $entries) {
-        $path = [string](Get-OptionalPropertyValue -InputObject $entry -Name 'path')
-        if ([string]::IsNullOrWhiteSpace($path)) { continue }
-        $normalized = $path
-        try { $normalized = [System.IO.Path]::GetFullPath($path) } catch { }
-        if ($normalized -ieq $ScriptPath) { $result.Status = 'already'; return $result }
-        if ([System.IO.Path]::GetFileName($normalized) -ieq 'game-replay-auto.lua') {
-            $result.Status = 'other-copy'
-            $result.OtherPath = $path
-            return $result
-        }
-    }
-    $entries += [pscustomobject]@{ path = $ScriptPath.Replace('\', '/'); settings = [pscustomobject]@{} }
-    $modules | Add-Member -MemberType NoteProperty -Name 'scripts-tool' -Value $entries -Force
 
-    $result.BackupPath = New-ConfigBackup -ConfigPath $scenePath
+    # OBS keeps its own rolling Name.json.bak, so use a distinct backup name.
+    $backupPath = "$scenePath.before-game-replay.bak"
+    $suffix = 1
+    while (Test-Path -LiteralPath $backupPath) { $backupPath = "$scenePath.before-game-replay.$suffix.bak"; $suffix++ }
+    [System.IO.File]::WriteAllBytes($backupPath, $bytes)
+    $result.BackupPath = $backupPath
+    $temporary = "$scenePath.game-replay-$([guid]::NewGuid().ToString('N')).tmp"
     try {
-        [System.IO.File]::WriteAllText($scenePath, ($collection | ConvertTo-Json -Depth 100) + [Environment]::NewLine,
-            [System.Text.UTF8Encoding]::new($false))
-        $verified = [System.IO.File]::ReadAllText($scenePath) | ConvertFrom-Json
-        $registered = @($verified.modules.'scripts-tool' | Where-Object {
-            $null -ne $_ -and [string](Get-OptionalPropertyValue -InputObject $_ -Name 'path') -eq $ScriptPath.Replace('\', '/')
-        })
-        if ($registered.Count -ne 1) { throw 'The written scene collection does not list the script exactly once.' }
+        [System.IO.File]::WriteAllText($temporary, $updated, [System.Text.UTF8Encoding]::new($hasBom))
+        [System.IO.File]::Replace($temporary, $scenePath, [NullString]::Value)
     } catch {
-        Copy-Item -LiteralPath $result.BackupPath -Destination $scenePath -Force
-        throw "Could not add the script to OBS scene collection '$scenePath'; the backup was restored. $($_.Exception.Message)"
+        Write-Warning "Could not add the script to OBS scene collection '$scenePath'; it was not changed. Add the script in Tools > Scripts instead. $($_.Exception.Message)"
+        $result.Status = 'failed'
+        return $result
+    } finally {
+        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
+    }
+    if ([System.IO.File]::ReadAllText($scenePath) -cne $updated) {
+        Copy-Item -LiteralPath $backupPath -Destination $scenePath -Force
+        throw "The OBS scene collection '$scenePath' did not match after adding the script; the backup was restored."
     }
     $result.Status = 'registered'
     return $result
@@ -877,6 +1012,9 @@ $licenseTarget = Join-Path $resolvedScriptsDir 'LICENSE'
 $updaterTarget = Join-Path $resolvedScriptsDir 'update.ps1'
 $updaterLauncherTarget = Join-Path $resolvedScriptsDir 'Update OBS Game Replay Automation.cmd'
 $configExisted = Test-Path -LiteralPath $configTarget -PathType Leaf
+# Uninstall keeps the sidecar config but removes the runtime and its scene
+# registration, so a missing runtime marks a fresh install for registration.
+$runtimeExisted = Test-Path -LiteralPath $scriptTarget -PathType Leaf
 $preserveConfigExactly = $configExisted -and
     -not $OverwriteConfig -and
     $NonInteractive -and
@@ -1005,7 +1143,7 @@ try {
     # Fresh installs load the script for the user. Upgrades never re-add a
     # script the user removed. Scene files are covered by the rollback above.
     $scriptRegistration = [pscustomobject]@{ Status = 'skipped'; ScenePath = $null; OtherPath = $null; BackupPath = $null }
-    if (-not $configExisted -and -not $SkipScriptRegistration) {
+    if (-not $runtimeExisted -and -not $SkipScriptRegistration) {
         $scriptRegistration = Register-ObsScript -ConfigRoot $resolvedObsConfigRoot -ScriptPath $scriptTarget
     }
     foreach ($file in $managerFiles) { Copy-FileUnlessSamePath -Source $file.Source -Destination $file.Target }
@@ -1108,7 +1246,11 @@ if ($sceneMigration.FilesUpdated -gt 0) {
     Write-Host "  Scene files:   no migration needed"
 }
 if (-not [string]::IsNullOrWhiteSpace($ScriptRegistrationResultFile)) {
-    [System.IO.File]::WriteAllText($ScriptRegistrationResultFile, $scriptRegistration.Status, [System.Text.UTF8Encoding]::new($false))
+    # Installation has committed; reporting the outcome is advisory.
+    try {
+        [System.IO.File]::WriteAllText($ScriptRegistrationResultFile,
+            $scriptRegistration.Status + "`r`n" + [string]$scriptRegistration.OtherPath, [System.Text.UTF8Encoding]::new($false))
+    } catch { Write-Warning "Could not record the script registration result: $($_.Exception.Message)" }
 }
 Write-Host ""
 switch ($scriptRegistration.Status) {
@@ -1128,6 +1270,11 @@ switch ($scriptRegistration.Status) {
         Write-Host "  2. Click + and select: $scriptTarget"
     }
     default {
+        if ($scriptRegistration.Status -eq 'custom-location') {
+            Write-Host "OBS keeps your scene collections in a custom location, so setup left them unchanged."
+        } elseif ($scriptRegistration.Status -eq 'no-collection') {
+            Write-Host "No OBS scene collection was found yet (has OBS been opened at least once?)."
+        }
         Write-Host "Final OBS step:"
         Write-Host "  1. Open Tools > Scripts."
         Write-Host "  2. Remove any older duplicate copy of game-replay-auto.lua."
