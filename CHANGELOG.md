@@ -23,7 +23,8 @@
   match" and "same type" swapped relative to OBS's values.
 - The per-game editor lists saved rules, so they can be found and edited
   without focusing the game first. Folder name and replay length can be left
-  blank/0 to follow automatic naming and the default length.
+  blank/0 to inherit a matching advanced rule, otherwise automatic naming and
+  the default length.
 - Diagnostics report whether setup is complete and whether OBS has created
   the replay buffer.
 

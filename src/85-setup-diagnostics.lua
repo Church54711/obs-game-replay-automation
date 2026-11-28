@@ -64,7 +64,7 @@ function controls.setup_checks(health, targets)
         elseif health[key] and health[key .. "_in_scene"] then
             add(key, "ok", kind .. ' source "' .. name .. '" is in the current scene')
         elseif health[key .. "_exists"] and not health[key] then
-            add(key, "type", '"' .. name .. '" is not a ' .. kind .. " source. Pick a different source under Basics.")
+            add(key, "type", '"' .. name .. '" is not ' .. (kind:match("^[AEIOU]") and "an " or "a ") .. kind .. " source. Pick a different source under Basics.")
         elseif health[key] then
             add(key, "scene", kind .. ' source "' .. name .. '" is not in the current scene. Click "Add missing capture sources".', "create_sources")
         else

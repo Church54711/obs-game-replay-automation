@@ -2700,7 +2700,8 @@ function controls.add_properties(props)
 		"Use this to tell apart games that share an executable, such as javaw.exe.")
 	describe(obs.obs_properties_add_text(games, "editor_folder", "Folder name (blank uses the default)", obs.OBS_TEXT_DEFAULT),
 		"Blank uses the folder from a matching advanced rule, otherwise a name taken from the game.")
-	obs.obs_properties_add_int(games, "editor_seconds", "Replay length (seconds; 0 uses the default)", 0, 86400, 1)
+	describe(obs.obs_properties_add_int(games, "editor_seconds", "Replay length (seconds; 0 uses the default)", 0, 86400, 1),
+		"0 uses the length from a matching advanced rule, otherwise your default replay length.")
 	obs.obs_properties_add_bool(games, "editor_fullscreen", "Require fullscreen for this game")
 	obs.obs_properties_add_bool(games, "editor_enabled", "Allow this game (overrides ignored apps)")
 	add_buttons(games, {
@@ -2812,7 +2813,7 @@ function controls.setup_checks(health, targets)
         elseif health[key] and health[key .. "_in_scene"] then
             add(key, "ok", kind .. ' source "' .. name .. '" is in the current scene')
         elseif health[key .. "_exists"] and not health[key] then
-            add(key, "type", '"' .. name .. '" is not a ' .. kind .. " source. Pick a different source under Basics.")
+            add(key, "type", '"' .. name .. '" is not ' .. (kind:match("^[AEIOU]") and "an " or "a ") .. kind .. " source. Pick a different source under Basics.")
         elseif health[key] then
             add(key, "scene", kind .. ' source "' .. name .. '" is not in the current scene. Click "Add missing capture sources".', "create_sources")
         else
