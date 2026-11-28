@@ -675,5 +675,24 @@ fixture.test("adding sources refuses one name for both sources", function()
     assert(controls.notice:find("different names", 1, true), controls.notice)
 end)
 
+fixture.test("editor updates and removes rules written with spaces around |", function()
+    controls.settings.ui_game_overrides = "game.exe | campaign=enabled=true"
+    controls.overrides = parse_game_overrides(controls.settings.ui_game_overrides)
+    editor_apply("game.exe", "campaign", "Campaign", true)
+    assert(controls.settings.ui_game_overrides == "game.exe|campaign=folder=Campaign;fullscreen_only=true;enabled=true",
+        controls.settings.ui_game_overrides)
+    controls.apply_editor(true)
+    assert(controls.settings.ui_game_overrides == "", controls.settings.ui_game_overrides)
+end)
+fixture.test("the checklist reports a preferences error that stops automation", function()
+    fixture.profile["SimpleOutput.RecRB"] = true
+    fixture.scene = { items = { ["Game Capture"] = true, ["Game Audio"] = true } }
+    assert(controls.setup_text():find("Setup complete", 1, true))
+    user_store.error = "Settings file is corrupt"
+    local text = controls.setup_text()
+    user_store.error = nil
+    assert(text:find("Automation is stopped: Settings file is corrupt", 1, true) and not text:find("Setup complete", 1, true), text)
+end)
+
 prune_game_identities(true)
 return table.concat(fixture.results, "\n") .. "\nLua behavioral tests passed: " .. #fixture.results

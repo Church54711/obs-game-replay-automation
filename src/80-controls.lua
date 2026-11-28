@@ -195,7 +195,8 @@ function controls.write_editor_rules(changes)
 	for _, change in ipairs(changes) do changed[controls.rule_key(change.exe, change.title)] = true end
 	for line in (previous .. "\n"):gmatch("([^\n]*)\n") do
 		local existing = line:match("^([^=]+)=")
-		local key = existing and trim(existing):lower()
+		-- Normalize like the parser, so "game.exe | title" matches its key.
+		local key = existing and controls.rule_key(parse_match_expression(existing))
 		if key and changed[key] then
 			if not slots[key] then entries[#entries + 1] = {}; slots[key] = entries[#entries] end
 		elseif key then entries[#entries + 1] = line end

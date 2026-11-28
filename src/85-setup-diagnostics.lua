@@ -88,6 +88,8 @@ function controls.setup_checks(health, targets)
     else
         add("buffer", "ok", "Replay buffer is enabled")
     end
+    -- A preferences error stops automation (see poll_foreground_game).
+    if user_store.error then add("settings", "error", "Automation is stopped: " .. user_store.error) end
     local complete = true
     for _, check in ipairs(checks) do complete = complete and check.ok end
     return checks, complete, health

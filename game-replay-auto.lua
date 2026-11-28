@@ -2375,7 +2375,8 @@ function controls.write_editor_rules(changes)
 	for _, change in ipairs(changes) do changed[controls.rule_key(change.exe, change.title)] = true end
 	for line in (previous .. "\n"):gmatch("([^\n]*)\n") do
 		local existing = line:match("^([^=]+)=")
-		local key = existing and trim(existing):lower()
+		-- Normalize like the parser, so "game.exe | title" matches its key.
+		local key = existing and controls.rule_key(parse_match_expression(existing))
 		if key and changed[key] then
 			if not slots[key] then entries[#entries + 1] = {}; slots[key] = entries[#entries] end
 		elseif key then entries[#entries + 1] = line end
@@ -2839,6 +2840,8 @@ function controls.setup_checks(health, targets)
     else
         add("buffer", "ok", "Replay buffer is enabled")
     end
+    -- A preferences error stops automation (see poll_foreground_game).
+    if user_store.error then add("settings", "error", "Automation is stopped: " .. user_store.error) end
     local complete = true
     for _, check in ipairs(checks) do complete = complete and check.ok end
     return checks, complete, health
